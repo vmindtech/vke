@@ -90,13 +90,11 @@ type CredentialConfig struct {
 	RequireKubeconfigPublicKey bool
 }
 
-// NodeBootstrapConfig controls what a new node's user data carries. Nova keeps user data for the life
-// of the instance and serves it from the metadata service to anything on the node that asks.
+// NodeBootstrapConfig is about the single-use token in a new node's user data, the only sensitive value
+// written there. Nova keeps user data for the life of the instance and serves it from the metadata
+// service to anything on the node that asks, so join secrets are never written into it; there is no
+// setting for that.
 type NodeBootstrapConfig struct {
-	// TokenEnabled puts a single-use token in user data instead of the join secrets themselves; the
-	// node trades it for them over the VKE API. It needs a vke-agent release that knows --bootstrapToken
-	// (VKE_AGENT_VERSION): an older agent rejects the flag and the node never joins.
-	TokenEnabled bool
 	// TokenTTL is how long a node has, from the moment its server is requested, to redeem its token.
 	TokenTTL time.Duration
 }

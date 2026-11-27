@@ -136,6 +136,7 @@ func TestInitCreateCluster_AuthFailure(t *testing.T) {
 
 	err := svc.InitCreateCluster(context.Background(), "tok", initCreateRequest(), "cid-1")
 	require.ErrorIs(t, err, boom)
+	require.NotErrorIs(t, err, ErrClusterNameAlreadyExists)
 }
 
 func TestInitCreateCluster_MissingEncryptionKey(t *testing.T) {

@@ -75,8 +75,12 @@ func TestKubeconfigWrites_ValidationAndPersistence(t *testing.T) {
 							})
 					}
 				}
+				// Only a failure of an authorized request goes into the cluster's error list. The mocks
+				// are strict: for the other failures there is no CreateError expectation, so a write
+				// to the errors table on behalf of a caller who was never authorized fails the test.
+				authorized := scenario == "invalid base64" || scenario == "write error"
 				var logged <-chan struct{}
-				if scenario != "success" {
+				if authorized {
 					logged = expectClusterErrorLogged(m)
 				}
 				var id string
@@ -98,7 +102,11 @@ func TestKubeconfigWrites_ValidationAndPersistence(t *testing.T) {
 					assert.ErrorIs(t, err, boom)
 				}
 				assert.Empty(t, id)
-				waitClusterErrorLogged(t, logged)
+				if authorized {
+					waitClusterErrorLogged(t, logged)
+				} else {
+					waitForNoClusterErrorLogged()
+				}
 			})
 		}
 	}

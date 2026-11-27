@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -21,10 +22,17 @@ import (
 
 var bootstrapTokenPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
-// expectBootstrapTokensIssued turns bootstrap tokens on and records the rows stored for the next n nodes.
+// expectBootstrapTokensIssued records the rows stored for the next n nodes. Nodes are only created when
+// the URLs they send secrets to are https, so those are set here unless the test already set them.
 func expectBootstrapTokensIssued(t *testing.T, secrets *repomocks.MockISecretsRepository, role string, n int) *[]*model.NodeBootstrapToken {
 	t.Helper()
-	testutil.SetConfig(t, map[string]any{"NODE_BOOTSTRAP_TOKEN_ENABLED": true, "NODE_BOOTSTRAP_TOKEN_TTL_MINUTES": 20})
+	cfg := map[string]any{"NODE_BOOTSTRAP_TOKEN_TTL_MINUTES": 20}
+	for key, value := range map[string]string{"ENDPOINT": "https://vke.example.com", "ENVOY_ENDPOINT": "https://envoy.example.com"} {
+		if viper.GetString(key) == "" {
+			cfg[key] = value
+		}
+	}
+	testutil.SetConfig(t, cfg)
 	var rows []*model.NodeBootstrapToken
 	secrets.EXPECT().PutBootstrapToken(gomock.Any(), gomock.Any()).DoAndReturn(
 		func(_ context.Context, row *model.NodeBootstrapToken) error {
@@ -53,68 +61,91 @@ func assertOnlyBootstrapTokenInUserData(t *testing.T, script string, stored *mod
 	assert.Equal(t, nodeBootstrapTokenHash(token), stored.TokenHash)
 	assert.NotEqual(t, token, stored.TokenHash, "only the hash may be stored")
 
-	for _, emptyFlag := range []string{"--rke2Token=", "--rke2AgentVKEAPIAuthToken=", "--applicationCredentialID=", "--applicationCredentialKey="} {
-		assert.Contains(t, args, emptyFlag)
+	// The join token, a Keystone token and the application credential have no flag at all.
+	for _, gone := range []string{"--rke2Token", "--rke2AgentVKEAPIAuthToken", "--applicationCredentialID", "--applicationCredentialKey"} {
+		assert.NotContains(t, script, gone)
 	}
 	for _, value := range forbidden {
 		assert.NotContains(t, script, value)
 	}
 }
 
-func TestNodeUserDataSecretsFor_Inline(t *testing.T) {
-	// no Secrets() expectation: nothing is stored unless bootstrap tokens are enabled
-	repo := repomocks.NewMockIRepository(gomock.NewController(t))
-	inline := nodeUserDataSecrets{RKE2Token: "join", AuthToken: "keystone", ApplicationCredentialID: "ac", ApplicationCredentialSecret: "secret"}
-
-	first, err := nodeUserDataSecretsFor(context.Background(), repo, "cid-1", nodeBootstrapRoleInit, inline)
-	require.NoError(t, err)
-	assert.Equal(t, inline, first, "the first master pushes the kubeconfig and installs the in-cluster components")
-
-	// vke-agent ignores the Keystone token and the application credential on every other node, so
-	// they are not written there even if a caller passes them.
-	other, err := nodeUserDataSecretsFor(context.Background(), repo, "cid-1", nodeBootstrapRoleJoin, inline)
-	require.NoError(t, err)
-	assert.Equal(t, nodeUserDataSecrets{RKE2Token: "join"}, other)
+func bootstrapRepo(t *testing.T) (*repomocks.MockIRepository, *repomocks.MockISecretsRepository) {
+	t.Helper()
+	ctrl := gomock.NewController(t)
+	repo := repomocks.NewMockIRepository(ctrl)
+	secrets := repomocks.NewMockISecretsRepository(ctrl)
+	repo.EXPECT().Secrets().Return(secrets).AnyTimes()
+	return repo, secrets
 }
 
-func TestNodeUserDataSecretsFor_BootstrapToken(t *testing.T) {
+func TestIssueNodeBootstrapToken(t *testing.T) {
 	for _, role := range []string{nodeBootstrapRoleInit, nodeBootstrapRoleJoin} {
 		t.Run(role, func(t *testing.T) {
-			ctrl := gomock.NewController(t)
-			repo := repomocks.NewMockIRepository(ctrl)
-			secrets := repomocks.NewMockISecretsRepository(ctrl)
-			repo.EXPECT().Secrets().Return(secrets).AnyTimes()
+			repo, secrets := bootstrapRepo(t)
 			stored := expectBootstrapTokensIssued(t, secrets, role, 2)
 
-			inline := nodeUserDataSecrets{RKE2Token: "join", AuthToken: "keystone", ApplicationCredentialID: "ac", ApplicationCredentialSecret: "secret"}
-			a, err := nodeUserDataSecretsFor(context.Background(), repo, "cid-1", role, inline)
+			a, err := issueNodeBootstrapToken(context.Background(), repo, "cid-1", role)
 			require.NoError(t, err)
-			b, err := nodeUserDataSecretsFor(context.Background(), repo, "cid-1", role, inline)
+			b, err := issueNodeBootstrapToken(context.Background(), repo, "cid-1", role)
 			require.NoError(t, err)
 
-			for i, got := range []nodeUserDataSecrets{a, b} {
-				assert.Regexp(t, bootstrapTokenPattern, got.BootstrapToken)
-				assert.Equal(t, nodeUserDataSecrets{BootstrapToken: got.BootstrapToken}, got, "nothing else goes into user data")
-				assert.Equal(t, nodeBootstrapTokenHash(got.BootstrapToken), (*stored)[i].TokenHash)
+			for i, token := range []string{a, b} {
+				assert.Regexp(t, bootstrapTokenPattern, token)
+				assert.Equal(t, nodeBootstrapTokenHash(token), (*stored)[i].TokenHash)
 			}
-			assert.NotEqual(t, a.BootstrapToken, b.BootstrapToken)
+			assert.NotEqual(t, a, b, "a token is single-use: every node gets its own")
 		})
 	}
 }
 
 // A server is not requested with a token VKE could not record: the node could never redeem it.
-func TestNodeUserDataSecretsFor_StoreFailure(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	repo := repomocks.NewMockIRepository(ctrl)
-	secrets := repomocks.NewMockISecretsRepository(ctrl)
-	repo.EXPECT().Secrets().Return(secrets).AnyTimes()
-	testutil.SetConfig(t, map[string]any{"NODE_BOOTSTRAP_TOKEN_ENABLED": true})
+func TestIssueNodeBootstrapToken_StoreFailure(t *testing.T) {
+	repo, secrets := bootstrapRepo(t)
+	testutil.SetConfig(t, map[string]any{"ENDPOINT": "https://vke.example.com"})
 	boom := errors.New("database unavailable")
 	secrets.EXPECT().PutBootstrapToken(gomock.Any(), gomock.Any()).Return(boom)
 
-	got, err := nodeUserDataSecretsFor(context.Background(), repo, "cid-1", nodeBootstrapRoleJoin, nodeUserDataSecrets{RKE2Token: "join"})
+	token, err := issueNodeBootstrapToken(context.Background(), repo, "cid-1", nodeBootstrapRoleJoin)
 	require.ErrorIs(t, err, boom)
-	assert.Equal(t, nodeUserDataSecrets{}, got)
+	assert.Empty(t, token)
+}
+
+// A node sends its bootstrap token to ENDPOINT, and the first master sends the in-cluster credential to
+// ENVOY_ENDPOINT. Neither may be plain http, in any environment: no token is issued and no server is
+// created.
+func TestIssueNodeBootstrapToken_RefusesPlainHTTPEndpoints(t *testing.T) {
+	for name, tc := range map[string]struct {
+		endpoint, envoy string
+		role            string
+	}{
+		"VKE endpoint is http":                    {"http://vke.example.com/api/v1", "https://envoy.example.com", nodeBootstrapRoleJoin},
+		"VKE endpoint is http, first master":      {"http://vke.example.com/api/v1", "https://envoy.example.com", nodeBootstrapRoleInit},
+		"VKE endpoint is not set":                 {"", "https://envoy.example.com", nodeBootstrapRoleJoin},
+		"VKE endpoint has no scheme":              {"vke.example.com/api/v1", "https://envoy.example.com", nodeBootstrapRoleJoin},
+		"identity endpoint is http, first master": {"https://vke.example.com/api/v1", "http://envoy.example.com", nodeBootstrapRoleInit},
+		"identity endpoint not set, first master": {"https://vke.example.com/api/v1", "", nodeBootstrapRoleInit},
+	} {
+		t.Run(name, func(t *testing.T) {
+			repo, _ := bootstrapRepo(t) // no PutBootstrapToken expectation: nothing is stored
+			testutil.SetConfig(t, map[string]any{"ENDPOINT": tc.endpoint, "ENVOY_ENDPOINT": tc.envoy})
+
+			token, err := issueNodeBootstrapToken(context.Background(), repo, "cid-1", tc.role)
+			require.ErrorIs(t, err, ErrNodeEndpointNotHTTPS)
+			assert.Empty(t, token)
+		})
+	}
+
+	// Only the first master talks to the identity endpoint.
+	t.Run("identity endpoint is http, joining node", func(t *testing.T) {
+		repo, secrets := bootstrapRepo(t)
+		testutil.SetConfig(t, map[string]any{"ENDPOINT": "https://vke.example.com/api/v1", "ENVOY_ENDPOINT": "http://envoy.example.com"})
+		secrets.EXPECT().PutBootstrapToken(gomock.Any(), gomock.Any()).Return(nil)
+
+		token, err := issueNodeBootstrapToken(context.Background(), repo, "cid-1", nodeBootstrapRoleJoin)
+		require.NoError(t, err)
+		assert.Regexp(t, bootstrapTokenPattern, token)
+	})
 }
 
 const redeemToken = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"

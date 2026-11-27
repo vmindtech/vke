@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -90,18 +89,10 @@ func TestAddNode_Guards(t *testing.T) {
 }
 
 func TestAddNode_CreatesWorker(t *testing.T) {
-	t.Run("join token in user data", func(t *testing.T) { testAddNodeCreatesWorker(t, false) })
-	t.Run("bootstrap token in user data", func(t *testing.T) { testAddNodeCreatesWorker(t, true) })
-}
-
-func testAddNodeCreatesWorker(t *testing.T, bootstrapTokens bool) {
 	svc, m := newNodeGroupsServiceForTest(t)
 	computesConfig(t)
 	testutil.ChdirRepoRoot(t)
-	var issued *[]*model.NodeBootstrapToken
-	if bootstrapTokens {
-		issued = expectBootstrapTokensIssued(t, m.secrets, nodeBootstrapRoleJoin, 1)
-	}
+	issued := expectBootstrapTokensIssued(t, m.secrets, nodeBootstrapRoleJoin, 1)
 	m.clusters.EXPECT().GetClusterByUUID(gomock.Any(), "cid-1").Return(nodeGroupsTestCluster(), nil)
 	m.identity.EXPECT().CheckAuthToken(gomock.Any(), "tok", "p1").Return(nil)
 	m.nodeGroups.EXPECT().GetNodeGroupByUUID(gomock.Any(), "ng-1").Return(nodeGroupsTestGroup(), nil)
@@ -146,16 +137,10 @@ func testAddNodeCreatesWorker(t *testing.T, bootstrapTokens bool) {
 	for _, value := range []string{"api.example.test", "role=worker", "dedicated=worker:NoSchedule"} {
 		assert.Contains(t, string(script), value)
 	}
-	args := strings.Fields(string(script))
-	// The caller's own Keystone token created the server; it must not be left in the node's user data.
-	assert.Contains(t, args, "--rke2AgentVKEAPIAuthToken=")
-	if bootstrapTokens {
-		require.Len(t, *issued, 1)
-		assertOnlyBootstrapTokenInUserData(t, string(script), (*issued)[0], "reg-token")
-		return
-	}
-	assert.Contains(t, args, "--rke2Token=reg-token")
-	assert.NotContains(t, string(script), "--bootstrapToken")
+	// Neither the join token nor the caller's own Keystone token, which created the server, is left in
+	// the node's user data.
+	require.Len(t, *issued, 1)
+	assertOnlyBootstrapTokenInUserData(t, string(script), (*issued)[0], "reg-token")
 }
 
 func serverGroupMembers(ids ...string) resource.GetServerGroupResponse {

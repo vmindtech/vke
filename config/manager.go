@@ -281,8 +281,7 @@ func (c *configureManager) GetNodeBootstrapConfig() NodeBootstrapConfig {
 		minutes = defaultNodeBootstrapTokenTTLMinutes
 	}
 	return NodeBootstrapConfig{
-		TokenEnabled: viper.GetBool("NODE_BOOTSTRAP_TOKEN_ENABLED"),
-		TokenTTL:     time.Duration(minutes) * time.Minute,
+		TokenTTL: time.Duration(minutes) * time.Minute,
 	}
 }
 

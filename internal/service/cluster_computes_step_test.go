@@ -66,18 +66,10 @@ func TestStepEnsureComputes_ServerGroupsNotReady(t *testing.T) {
 }
 
 func TestStepEnsureComputes_CreatesMasterOne(t *testing.T) {
-	t.Run("secrets in user data", func(t *testing.T) { testStepEnsureComputesCreatesMasterOne(t, false) })
-	t.Run("bootstrap token in user data", func(t *testing.T) { testStepEnsureComputesCreatesMasterOne(t, true) })
-}
-
-func testStepEnsureComputesCreatesMasterOne(t *testing.T, bootstrapTokens bool) {
 	svc, m := newClusterServiceForTest(t)
 	computesConfig(t)
 	testutil.ChdirRepoRoot(t) // rke2 template is read relative to the repo root
-	var issued *[]*model.NodeBootstrapToken
-	if bootstrapTokens {
-		issued = expectBootstrapTokensIssued(t, m.secrets, nodeBootstrapRoleInit, 1)
-	}
+	issued := expectBootstrapTokensIssued(t, m.secrets, nodeBootstrapRoleInit, 1)
 
 	m.resources.EXPECT().GetResourceByClusterUUID(gomock.Any(), "cid-1", "server_group_master").
 		Return([]model.Resource{{ResourceUUID: "srvgrp-m"}}, nil)
@@ -148,16 +140,10 @@ func testStepEnsureComputesCreatesMasterOne(t *testing.T, bootstrapTokens bool) 
 	script := string(userData)
 	assert.Contains(t, script, "hash.vke.example.com")
 	assert.Contains(t, strings.Fields(script), "--initialize=true")
-	if bootstrapTokens {
-		require.Len(t, *issued, 1)
-		assertOnlyBootstrapTokenInUserData(t, script, (*issued)[0], "reg-token", "ac-1", "app-secret")
-	} else {
-		assert.Contains(t, script, "reg-token", "rke2 register token must be in cloud-init")
-		assert.Contains(t, script, "ac-1")
-		assert.Contains(t, script, "app-secret", "decrypted app credential secret is embedded in user data")
-		assert.Contains(t, strings.Fields(script), "--rke2AgentVKEAPIAuthToken=tok", "the first master pushes the kubeconfig with it")
-		assert.NotContains(t, script, "--bootstrapToken")
-	}
+	// The first master's user data holds no join token, no application credential and no Keystone
+	// token: it gets them from VKE in exchange for its single-use token.
+	require.Len(t, *issued, 1)
+	assertOnlyBootstrapTokenInUserData(t, script, (*issued)[0], "reg-token", "ac-1", "app-secret")
 
 	require.NotNil(t, updatedNG)
 	assert.Equal(t, NodeGroupActiveStatus, updatedNG.NodeGroupsStatus)

@@ -83,38 +83,61 @@ func TestGenerateUserDataFromTemplate(t *testing.T) {
 	testutil.ChdirRepoRoot(t)
 
 	got, err := GenerateUserDataFromTemplate(
-		"true", "server", "rke2-token-123", "10.0.0.5", "v1.28.3",
+		"true", "server", "10.0.0.5", "v1.28.3",
 		"demo-cluster", "cluster-uuid-1", "project-uuid-1", "https://vke.example.com",
-		"auth-token-x", "v1.0.0", "node-label", "taint-a", "https://auth.example.com",
-		"v1.28.0", "v0.2.0", "app-cred-id", "app-cred-key", "v0.3.0", "public-net-id", "",
-	)
-	require.NoError(t, err)
-	for _, want := range []string{
-		"rke2-token-123", "10.0.0.5", "demo-cluster", "cluster-uuid-1",
-		"auth-token-x", "app-cred-id", "app-cred-key", "public-net-id",
-	} {
-		assert.Contains(t, got, want)
-	}
-	// An agent release that predates bootstrap tokens rejects flags it does not know.
-	assert.NotContains(t, got, "--bootstrapToken")
-}
-
-func TestGenerateUserDataFromTemplate_BootstrapToken(t *testing.T) {
-	testutil.ChdirRepoRoot(t)
-
-	got, err := GenerateUserDataFromTemplate(
-		"false", "agent", "", "10.0.0.5", "v1.28.3",
-		"demo-cluster", "cluster-uuid-1", "", "https://vke.example.com",
-		"", "v1.0.0", "node-label", "", "", "", "", "", "", "", "public-net-id", "one-time-token",
+		"v1.0.0", "node-label", "taint-a", "https://auth.example.com",
+		"v1.28.0", "v0.2.0", "v0.3.0", "public-net-id", "one-time-token",
 	)
 	require.NoError(t, err)
 	args := strings.Fields(got)
-	assert.Contains(t, args, "--bootstrapToken=one-time-token")
-	assert.Contains(t, args, "--rke2Token=")
-	assert.Contains(t, args, "--rke2AgentVKEAPIAuthToken=")
-	assert.Contains(t, args, "--applicationCredentialKey=")
-	assert.Contains(t, args, "--rke2ClusterUUID=cluster-uuid-1")
-	assert.Contains(t, args, "--rke2AgentVKEAPIEndpoint=https://vke.example.com")
+	for _, want := range []string{
+		"--initialize=true",
+		"--rke2AgentType=server",
+		"--serverAddress=10.0.0.5",
+		"--rke2ClusterName=demo-cluster",
+		"--rke2ClusterUUID=cluster-uuid-1",
+		"--rke2ClusterProjectUUID=project-uuid-1",
+		"--rke2AgentVKEAPIEndpoint=https://vke.example.com",
+		"--vkeCloudAuthURL=https://auth.example.com",
+		"--loadBalancerFloatingNetworkID=public-net-id",
+		"--bootstrapToken=one-time-token",
+	} {
+		assert.Contains(t, args, want)
+	}
+}
+
+// The template has no flag that could carry a join token, a Keystone token or an application
+// credential: user data is readable from the metadata service for the life of the instance.
+func TestGenerateUserDataFromTemplate_HasNoPlaceForJoinSecrets(t *testing.T) {
+	testutil.ChdirRepoRoot(t)
+
+	template, err := os.ReadFile("scripts/rke2-init-sh.tpl")
+	require.NoError(t, err)
+	got, err := GenerateUserDataFromTemplate(
+		"true", "server", "10.0.0.5", "v1.28.3",
+		"demo-cluster", "cluster-uuid-1", "project-uuid-1", "https://vke.example.com",
+		"v1.0.0", "", "", "https://auth.example.com",
+		"v1.28.0", "v0.2.0", "v0.3.0", "public-net-id", "one-time-token",
+	)
+	require.NoError(t, err)
+	for _, text := range []string{string(template), got} {
+		for _, gone := range []string{"rke2Token", "AuthToken", "applicationCredential", "Secret"} {
+			assert.NotContains(t, text, gone)
+		}
+	}
+}
+
+// A script without a bootstrap token would start a node that has no way to get its join secrets.
+func TestGenerateUserDataFromTemplate_RequiresBootstrapToken(t *testing.T) {
+	testutil.ChdirRepoRoot(t)
+
+	got, err := GenerateUserDataFromTemplate(
+		"false", "agent", "10.0.0.5", "v1.28.3",
+		"demo-cluster", "cluster-uuid-1", "", "https://vke.example.com",
+		"v1.0.0", "node-label", "", "", "", "", "", "public-net-id", "",
+	)
+	require.ErrorContains(t, err, "bootstrap token")
+	assert.Empty(t, got)
 }
 
 func TestGenerateUserDataFromTemplate_MissingTemplate(t *testing.T) {
@@ -124,8 +147,8 @@ func TestGenerateUserDataFromTemplate_MissingTemplate(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chdir(wd) })
 
 	_, err = GenerateUserDataFromTemplate(
-		"true", "server", "t", "a", "v", "c", "u", "p", "e",
-		"t", "v", "l", "t", "u", "v", "v", "i", "k", "v", "n", "",
+		"true", "server", "a", "v", "c", "u", "p", "e",
+		"v", "l", "t", "u", "v", "v", "v", "n", "token",
 	)
 	require.Error(t, err)
 }

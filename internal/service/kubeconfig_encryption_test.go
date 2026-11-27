@@ -214,8 +214,7 @@ func TestInitCreateCluster_KubeconfigPublicKey(t *testing.T) {
 		assert.Equal(t, recipient, req.KubeconfigPublicKey, "the job payload carries the normalized value")
 	})
 
-	// Rejected before anything is created in Keystone. The caller is authorized first, as for every other
-	// answer about the project.
+	// Rejected once the caller is authorized, and before anything is created in Keystone.
 	for name, tc := range map[string]struct {
 		recipient string
 		required  bool
@@ -228,8 +227,10 @@ func TestInitCreateCluster_KubeconfigPublicKey(t *testing.T) {
 			svc, m := newClusterServiceForTest(t)
 			testutil.SetConfig(t, map[string]any{"VKE_ENCRYPTION_KEY": flowEncKey, "KUBECONFIG_REQUIRE_PUBLIC_KEY": tc.required})
 			m.clusters.EXPECT().GetClusterByUUID(gomock.Any(), "cid-1").Return(nil, nil)
-			m.identity.EXPECT().CheckAuthToken(gomock.Any(), "tok", "p1").Return(nil)
-			m.clusters.EXPECT().ClusterNameExists(gomock.Any(), "p1", "demo").Return(false, nil)
+			gomock.InOrder(
+				m.identity.EXPECT().CheckAuthToken(gomock.Any(), "tok", "p1").Return(nil),
+				m.clusters.EXPECT().ClusterNameExists(gomock.Any(), "p1", "demo").Return(false, nil),
+			)
 			// no CreateApplicationCredential expectation
 
 			req := initCreateRequest()

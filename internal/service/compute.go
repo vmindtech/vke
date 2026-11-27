@@ -6,9 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
-	"net/http/httputil"
 	"strings"
 
 	"github.com/sirupsen/logrus"
@@ -69,17 +67,14 @@ func (cs *computeService) CreateCompute(ctx context.Context, authToken string, r
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusAccepted {
-		b, err := httputil.DumpResponse(resp, true)
-		if err != nil {
-			log.Fatalln(err)
-		}
+		body := errorResponseBody(resp)
 		cs.logger.WithFields(logrus.Fields{
 			"status_code": resp.StatusCode,
 			"error_msg":   resp.Status,
-			"full":        string(b),
+			"body":        body,
 		}).Error("failed to create compute")
 
-		return resource.CreateComputeResponse{}, fmt.Errorf("failed to create compute, status code: %v, error msg: %v", resp.StatusCode, string(b))
+		return resource.CreateComputeResponse{}, fmt.Errorf("failed to create compute, status code: %v, error msg: %v", resp.StatusCode, body)
 	}
 
 	var respDecoder resource.CreateComputeResponse

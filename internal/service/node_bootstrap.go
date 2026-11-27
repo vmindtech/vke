@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -23,13 +24,12 @@ import (
 //
 // Nova keeps a server's user data for the life of the instance and serves it from the metadata service
 // to anything on the node that asks, so whatever is written there has to be assumed readable later.
+// No secret is ever written there: not the RKE2 join token, not the in-cluster application credential,
+// not a Keystone token. There is no setting that brings any of them back.
 //
-// Inline (default): user data carries the RKE2 join token; the first master's also carries the in-cluster
-// application credential and a Keystone token for its kubeconfig push.
-//
-// Bootstrap token (NODE_BOOTSTRAP_TOKEN_ENABLED): user data carries only a single-use token that expires
-// in minutes. vke-agent trades it for those values over the VKE API before anything else runs on the
-// node; afterwards the user data is worthless. VKE stores only the token's SHA-256.
+// User data carries one sensitive value, a single-use token that expires in minutes. vke-agent trades it
+// for the join secrets over the VKE API, over HTTPS, before anything else runs on the node; afterwards
+// the user data is worthless. VKE stores only the token's SHA-256.
 
 // Roles of a node bootstrap token: what the node redeeming it receives.
 const (
@@ -47,15 +47,9 @@ const nodeBootstrapTokenBytes = 32
 // cluster that is being deleted. The reasons are deliberately not told apart to the caller.
 var ErrNodeBootstrapRejected = errors.New("node bootstrap token rejected")
 
-// nodeUserDataSecrets are the sensitive values a node's user data can carry.
-type nodeUserDataSecrets struct {
-	RKE2Token                   string
-	AuthToken                   string
-	ApplicationCredentialID     string
-	ApplicationCredentialSecret string
-	// BootstrapToken replaces all of the above when bootstrap tokens are enabled.
-	BootstrapToken string
-}
+// ErrNodeEndpointNotHTTPS means a URL that new nodes send secrets to is not an https URL. No node is
+// created in that case: vke-agent refuses such a URL, and the node would never join.
+var ErrNodeEndpointNotHTTPS = errors.New("node endpoint is not an https URL")
 
 func nodeBootstrapTokenHash(token string) string {
 	sum := sha256.Sum256([]byte(token))
@@ -70,35 +64,46 @@ func newNodeBootstrapToken() (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-// nodeUserDataSecretsFor returns what the user data of one new node carries. Call it once per node: a
-// bootstrap token is single-use.
-func nodeUserDataSecretsFor(ctx context.Context, repo repository.IRepository, clusterUUID, role string, inline nodeUserDataSecrets) (nodeUserDataSecrets, error) {
-	cfg := config.GlobalConfig.GetNodeBootstrapConfig()
-	if !cfg.TokenEnabled {
-		if role != nodeBootstrapRoleInit {
-			// Only the first master pushes the kubeconfig and installs the in-cluster components;
-			// vke-agent ignores these values on every other node.
-			return nodeUserDataSecrets{RKE2Token: inline.RKE2Token}, nil
-		}
-		return inline, nil
-	}
+func isHTTPSURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	return err == nil && u.Scheme == "https" && u.Host != ""
+}
 
+// checkNodeEndpoints verifies the URLs a node of this role sends secrets to. Every node redeems its
+// bootstrap token at ENDPOINT. The first master also authenticates the in-cluster application
+// credential against ENVOY_ENDPOINT.
+func checkNodeEndpoints(role string) error {
+	if !isHTTPSURL(config.GlobalConfig.GetWebConfig().Endpoint) {
+		return fmt.Errorf("%w: ENDPOINT, where nodes redeem their bootstrap token", ErrNodeEndpointNotHTTPS)
+	}
+	if role == nodeBootstrapRoleInit && !isHTTPSURL(config.GlobalConfig.GetEndpointsConfig().EnvoyEndpoint) {
+		return fmt.Errorf("%w: ENVOY_ENDPOINT, where the first master authenticates the in-cluster credential", ErrNodeEndpointNotHTTPS)
+	}
+	return nil
+}
+
+// issueNodeBootstrapToken mints the token that goes into the user data of one new node and stores its
+// hash. Call it once per node: a token is single-use.
+func issueNodeBootstrapToken(ctx context.Context, repo repository.IRepository, clusterUUID, role string) (string, error) {
+	if err := checkNodeEndpoints(role); err != nil {
+		return "", err
+	}
 	token, err := newNodeBootstrapToken()
 	if err != nil {
-		return nodeUserDataSecrets{}, err
+		return "", err
 	}
 	now := time.Now()
 	err = repo.Secrets().PutBootstrapToken(ctx, &model.NodeBootstrapToken{
 		ClusterUUID: clusterUUID,
 		TokenHash:   nodeBootstrapTokenHash(token),
 		Role:        role,
-		ExpiresAt:   now.Add(cfg.TokenTTL),
+		ExpiresAt:   now.Add(config.GlobalConfig.GetNodeBootstrapConfig().TokenTTL),
 		CreatedAt:   now,
 	})
 	if err != nil {
-		return nodeUserDataSecrets{}, fmt.Errorf("store node bootstrap token: %w", err)
+		return "", fmt.Errorf("store node bootstrap token: %w", err)
 	}
-	return nodeUserDataSecrets{BootstrapToken: token}, nil
+	return token, nil
 }
 
 // RedeemNodeBootstrapToken hands a new node its join secrets in exchange for the single-use token from

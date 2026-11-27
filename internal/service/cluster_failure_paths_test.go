@@ -26,6 +26,7 @@ func TestInitCreateCluster_DependencyFailures(t *testing.T) {
 			computesConfig(t)
 			boom := errors.New("dependency unavailable")
 			m.clusters.EXPECT().GetClusterByUUID(gomock.Any(), "cid-1").Return(nil, nil)
+			// The caller is authorized before the name lookup, so the check happens in every stage.
 			m.identity.EXPECT().CheckAuthToken(gomock.Any(), "tok", "p1").Return(nil)
 			var nameErr error
 			if stage == "name lookup" {
@@ -102,12 +103,8 @@ func TestClusterReads_DependencyFailures(t *testing.T) {
 					_, err = svc.UpdateCluster(context.Background(), "tok", "cid-1", updateRequest())
 				}
 				if stage == "missing project" {
-					if operation == "kubeconfig" {
-						// Existing behavior: this guard returns the nil lookup error.
-						require.NoError(t, err)
-					} else {
-						require.ErrorContains(t, err, "failed to get cluster")
-					}
+					// Every read refuses a cluster without a project; none answers with an empty success.
+					require.ErrorContains(t, err, "failed to get cluster")
 				} else {
 					require.ErrorIs(t, err, boom)
 				}

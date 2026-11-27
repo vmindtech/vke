@@ -1869,13 +1869,13 @@ func (c *clusterService) stepEnsureComputes(ctx context.Context, authToken strin
 		}
 	}
 
-	// in-cluster credential secret and join token for the node user data
-	appSecret, err := c.clusterCredentialSecret(ctx, cluster)
-	if err != nil {
+	// The first master gets the in-cluster credential and the join token from VKE when it redeems its
+	// bootstrap token; neither is written into user data. They are opened here only so the step fails
+	// before a server is created that could never join.
+	if _, err := c.clusterCredentialSecret(ctx, cluster); err != nil {
 		return err
 	}
-	registerToken, err := openClusterToken(cluster.ClusterUUID, sealPurposeRegisterToken, cluster.ClusterRegisterToken)
-	if err != nil {
+	if _, err := openClusterToken(cluster.ClusterUUID, sealPurposeRegisterToken, cluster.ClusterRegisterToken); err != nil {
 		return fmt.Errorf("open cluster register token: %w", err)
 	}
 
@@ -1930,36 +1930,27 @@ func (c *clusterService) stepEnsureComputes(ctx context.Context, authToken strin
 			return fmt.Errorf("computes: no network_port_master for master-1")
 		}
 		portIdx := 0
-		nodeSecrets, err := nodeUserDataSecretsFor(ctx, c.repository, cluster.ClusterUUID, nodeBootstrapRoleInit, nodeUserDataSecrets{
-			RKE2Token:                   registerToken,
-			AuthToken:                   authToken,
-			ApplicationCredentialID:     cluster.ApplicationCredentialID,
-			ApplicationCredentialSecret: appSecret,
-		})
+		bootstrapToken, err := issueNodeBootstrapToken(ctx, c.repository, cluster.ClusterUUID, nodeBootstrapRoleInit)
 		if err != nil {
 			return err
 		}
 		rke2InitScript, err := GenerateUserDataFromTemplate("true",
 			MasterServerType,
-			nodeSecrets.RKE2Token,
 			cluster.ClusterEndpoint,
 			req.KubernetesVersion,
 			req.ClusterName,
 			cluster.ClusterUUID,
 			req.ProjectID,
 			config.GlobalConfig.GetWebConfig().Endpoint,
-			nodeSecrets.AuthToken,
 			config.GlobalConfig.GetVkeAgentConfig().VkeAgentVersion,
 			"",
 			"",
 			fmt.Sprintf("%s/v3/", config.GlobalConfig.GetEndpointsConfig().EnvoyEndpoint),
 			config.GlobalConfig.GetVkeAgentConfig().ClusterAutoscalerVersion,
 			config.GlobalConfig.GetVkeAgentConfig().CloudProviderVkeVersion,
-			nodeSecrets.ApplicationCredentialID,
-			nodeSecrets.ApplicationCredentialSecret,
 			config.GlobalConfig.GetVkeAgentConfig().ClusterAgentVersion,
 			config.GlobalConfig.GetPublicNetworkIDConfig().PublicNetworkID,
-			nodeSecrets.BootstrapToken,
+			bootstrapToken,
 		)
 		if err != nil {
 			return err
@@ -2054,10 +2045,9 @@ func (c *clusterService) stepEnsurePostKubeconfigComputes(ctx context.Context, a
 		}
 	}
 
-	// Nodes that join an existing cluster need the join token only; the in-cluster credential is
-	// installed by the first master.
-	registerToken, err := openClusterToken(cluster.ClusterUUID, sealPurposeRegisterToken, cluster.ClusterRegisterToken)
-	if err != nil {
+	// Joining nodes get the join token from VKE when they redeem their bootstrap token. It is opened
+	// here only so the step fails before servers are created that could never join.
+	if _, err := openClusterToken(cluster.ClusterUUID, sealPurposeRegisterToken, cluster.ClusterRegisterToken); err != nil {
 		return fmt.Errorf("open cluster register token: %w", err)
 	}
 
@@ -2109,31 +2099,27 @@ func (c *clusterService) stepEnsurePostKubeconfigComputes(ctx context.Context, a
 			masterNames[wantName] = struct{}{}
 			continue
 		}
-		nodeSecrets, err := nodeUserDataSecretsFor(ctx, c.repository, cluster.ClusterUUID, nodeBootstrapRoleJoin, nodeUserDataSecrets{RKE2Token: registerToken})
+		bootstrapToken, err := issueNodeBootstrapToken(ctx, c.repository, cluster.ClusterUUID, nodeBootstrapRoleJoin)
 		if err != nil {
 			return err
 		}
 		rke2InitScript, err := GenerateUserDataFromTemplate("false",
 			MasterServerType,
-			nodeSecrets.RKE2Token,
 			cluster.ClusterEndpoint,
 			req.KubernetesVersion,
 			req.ClusterName,
 			cluster.ClusterUUID,
 			req.ProjectID,
 			config.GlobalConfig.GetWebConfig().Endpoint,
-			nodeSecrets.AuthToken,
 			config.GlobalConfig.GetVkeAgentConfig().VkeAgentVersion,
 			"",
 			"",
 			fmt.Sprintf("%s/v3/", config.GlobalConfig.GetEndpointsConfig().EnvoyEndpoint),
 			config.GlobalConfig.GetVkeAgentConfig().ClusterAutoscalerVersion,
 			config.GlobalConfig.GetVkeAgentConfig().CloudProviderVkeVersion,
-			nodeSecrets.ApplicationCredentialID,
-			nodeSecrets.ApplicationCredentialSecret,
 			config.GlobalConfig.GetVkeAgentConfig().ClusterAgentVersion,
 			config.GlobalConfig.GetPublicNetworkIDConfig().PublicNetworkID,
-			nodeSecrets.BootstrapToken,
+			bootstrapToken,
 		)
 		if err != nil {
 			return err
@@ -2204,31 +2190,27 @@ func (c *clusterService) stepEnsurePostKubeconfigComputes(ctx context.Context, a
 	}
 
 	for i := len(existingWorkers); i < req.WorkerNodeGroupMinSize && i < len(workerPorts); i++ {
-		nodeSecrets, err := nodeUserDataSecretsFor(ctx, c.repository, cluster.ClusterUUID, nodeBootstrapRoleJoin, nodeUserDataSecrets{RKE2Token: registerToken})
+		bootstrapToken, err := issueNodeBootstrapToken(ctx, c.repository, cluster.ClusterUUID, nodeBootstrapRoleJoin)
 		if err != nil {
 			return err
 		}
 		workerInitScript, err := GenerateUserDataFromTemplate("false",
 			WorkerServerType,
-			nodeSecrets.RKE2Token,
 			cluster.ClusterEndpoint,
 			req.KubernetesVersion,
 			req.ClusterName,
 			cluster.ClusterUUID,
 			req.ProjectID,
 			config.GlobalConfig.GetWebConfig().Endpoint,
-			nodeSecrets.AuthToken,
 			config.GlobalConfig.GetVkeAgentConfig().VkeAgentVersion,
 			workerNodeGroupLabelsCSV,
 			workerNodeGroupTaintsCSV,
 			fmt.Sprintf("%s/v3/", config.GlobalConfig.GetEndpointsConfig().EnvoyEndpoint),
 			config.GlobalConfig.GetVkeAgentConfig().ClusterAutoscalerVersion,
 			config.GlobalConfig.GetVkeAgentConfig().CloudProviderVkeVersion,
-			nodeSecrets.ApplicationCredentialID,
-			nodeSecrets.ApplicationCredentialSecret,
 			config.GlobalConfig.GetVkeAgentConfig().ClusterAgentVersion,
 			config.GlobalConfig.GetPublicNetworkIDConfig().PublicNetworkID,
-			nodeSecrets.BootstrapToken,
+			bootstrapToken,
 		)
 		if err != nil {
 			return err
@@ -2500,7 +2482,9 @@ func (c *clusterService) GetCluster(ctx context.Context, authToken, clusterID st
 		c.logger.WithFields(logrus.Fields{
 			"clusterUUID": clusterID,
 		}).Error("failed to get cluster")
-		return resource.GetClusterResponse{}, nil
+		// Never an empty success: the caller has not been authorized, and "not found" must not look
+		// like a cluster without fields.
+		return resource.GetClusterResponse{}, fmt.Errorf("failed to get cluster")
 	}
 
 	if cluster.ClusterProjectUUID == "" {
@@ -2546,7 +2530,7 @@ func (c *clusterService) GetClusterDetails(ctx context.Context, authToken, clust
 		c.logger.WithFields(logrus.Fields{
 			"clusterUUID": clusterID,
 		}).Error("failed to get cluster")
-		return resource.GetClusterDetailsResponse{}, nil
+		return resource.GetClusterDetailsResponse{}, fmt.Errorf("failed to get cluster")
 	}
 
 	if cluster.ClusterProjectUUID == "" {
@@ -3682,18 +3666,20 @@ func (c *clusterService) GetKubeConfig(ctx context.Context, authToken, clusterID
 		return resource.GetKubeConfigResponse{}, err
 	}
 
+	// err is nil in the two branches below. Returning it made a missing cluster, and a cluster without
+	// a project, an empty success that was served before any authorization.
 	if cluster == nil {
 		c.logger.WithFields(logrus.Fields{
 			"clusterUUID": clusterID,
 		}).Error("failed to get cluster")
-		return resource.GetKubeConfigResponse{}, err
+		return resource.GetKubeConfigResponse{}, fmt.Errorf("failed to get cluster")
 	}
 
 	if cluster.ClusterProjectUUID == "" {
 		c.logger.WithFields(logrus.Fields{
 			"clusterUUID": clusterID,
 		}).Error("failed to get cluster")
-		return resource.GetKubeConfigResponse{}, err
+		return resource.GetKubeConfigResponse{}, fmt.Errorf("failed to get cluster")
 	}
 
 	err = c.identityService.CheckAuthToken(ctx, token, cluster.ClusterProjectUUID)
@@ -3747,11 +3733,13 @@ func (c *clusterService) GetKubeConfig(ctx context.Context, authToken, clusterID
 func (c *clusterService) CreateKubeConfig(ctx context.Context, authToken string, req request.CreateKubeconfigRequest) (resource.CreateKubeconfigResponse, error) {
 	token := strings.Clone(authToken)
 
+	// Nothing is written to a cluster's error list until the caller is authorized for its project.
+	// The failures below need no valid token, so recording them let anyone fill the errors table, and
+	// put entries into the error list of a cluster they have no access to. They are still logged.
 	if req.ClusterID == "" {
 		c.logger.WithFields(logrus.Fields{
 			"clusterUUID": req.ClusterID,
 		}).Error("failed to get cluster")
-		c.logClusterErrorWithDetails(ctx, req.ClusterID, constants.ErrClusterGetFailed, "CreateKubeConfig", "failed to get cluster")
 		return resource.CreateKubeconfigResponse{}, fmt.Errorf("failed to get cluster")
 	}
 
@@ -3760,7 +3748,6 @@ func (c *clusterService) CreateKubeConfig(ctx context.Context, authToken string,
 		c.logger.WithError(err).WithFields(logrus.Fields{
 			"clusterUUID": req.ClusterID,
 		}).Error("failed to get cluster")
-		c.logClusterErrorWithDetails(ctx, req.ClusterID, constants.ErrClusterGetFailed, "CreateKubeConfig", err.Error())
 		return resource.CreateKubeconfigResponse{}, err
 	}
 
@@ -3768,7 +3755,6 @@ func (c *clusterService) CreateKubeConfig(ctx context.Context, authToken string,
 		c.logger.WithFields(logrus.Fields{
 			"clusterUUID": req.ClusterID,
 		}).Error("failed to get cluster")
-		c.logClusterErrorWithDetails(ctx, req.ClusterID, constants.ErrClusterGetFailed, "CreateKubeConfig", "failed to get cluster")
 		return resource.CreateKubeconfigResponse{}, fmt.Errorf("failed to get cluster")
 	}
 
@@ -3776,7 +3762,6 @@ func (c *clusterService) CreateKubeConfig(ctx context.Context, authToken string,
 		c.logger.WithFields(logrus.Fields{
 			"clusterUUID": req.ClusterID,
 		}).Error("failed to get cluster")
-		c.logClusterErrorWithDetails(ctx, req.ClusterID, constants.ErrClusterGetFailed, "CreateKubeConfig", "failed to get cluster")
 		return resource.CreateKubeconfigResponse{}, fmt.Errorf("failed to get cluster")
 	}
 
@@ -3785,7 +3770,6 @@ func (c *clusterService) CreateKubeConfig(ctx context.Context, authToken string,
 		c.logger.WithError(err).WithFields(logrus.Fields{
 			"clusterUUID": req.ClusterID,
 		}).Error("failed to check auth token")
-		c.logClusterErrorFiltered(ctx, req.ClusterID, constants.ErrAuthTokenCheckFailed, "CreateKubeConfig", err)
 		return resource.CreateKubeconfigResponse{}, err
 	}
 
@@ -3828,12 +3812,12 @@ func (c *clusterService) CreateKubeConfig(ctx context.Context, authToken string,
 func (c *clusterService) UpdateKubeConfig(ctx context.Context, authToken string, clusterID string, req request.UpdateKubeconfigRequest) (resource.UpdateKubeconfigResponse, error) {
 	token := strings.Clone(authToken)
 
+	// As in CreateKubeConfig: nothing goes into the cluster's error list before the caller is authorized.
 	cluster, err := c.repository.Cluster().GetClusterByUUID(ctx, clusterID)
 	if err != nil {
 		c.logger.WithError(err).WithFields(logrus.Fields{
 			"clusterUUID": clusterID,
 		}).Error("failed to get cluster")
-		c.logClusterErrorSimple(ctx, clusterID, "failed to get cluster", "UpdateKubeConfig")
 		return resource.UpdateKubeconfigResponse{}, err
 	}
 
@@ -3841,7 +3825,6 @@ func (c *clusterService) UpdateKubeConfig(ctx context.Context, authToken string,
 		c.logger.WithFields(logrus.Fields{
 			"clusterUUID": clusterID,
 		}).Error("failed to get cluster")
-		c.logClusterErrorSimple(ctx, clusterID, "failed to get cluster", "UpdateKubeConfig")
 		return resource.UpdateKubeconfigResponse{}, fmt.Errorf("failed to get cluster")
 	}
 
@@ -3849,7 +3832,6 @@ func (c *clusterService) UpdateKubeConfig(ctx context.Context, authToken string,
 		c.logger.WithFields(logrus.Fields{
 			"clusterUUID": clusterID,
 		}).Error("failed to get cluster")
-		c.logClusterErrorSimple(ctx, clusterID, "failed to get cluster", "UpdateKubeConfig")
 		return resource.UpdateKubeconfigResponse{}, fmt.Errorf("failed to get cluster")
 	}
 
@@ -3858,7 +3840,6 @@ func (c *clusterService) UpdateKubeConfig(ctx context.Context, authToken string,
 		c.logger.WithError(err).WithFields(logrus.Fields{
 			"clusterUUID": clusterID,
 		}).Error("failed to check auth token")
-		c.logClusterErrorSimple(ctx, clusterID, "failed to check auth token", "UpdateKubeConfig")
 		return resource.UpdateKubeconfigResponse{}, err
 	}
 
@@ -3923,6 +3904,13 @@ func (c *clusterService) UpdateCluster(ctx context.Context, authToken, clusterID
 		c.logger.WithError(err).WithFields(logrus.Fields{
 			"clusterUUID": clusterID,
 		}).Error("failed to check auth token")
+		return resource.UpdateClusterResponse{}, err
+	}
+
+	if err := checkClientClusterStatusChange(cluster.ClusterStatus, req.ClusterStatus); err != nil {
+		c.logger.WithError(err).WithFields(logrus.Fields{
+			"clusterUUID": clusterID,
+		}).Error("failed to update cluster")
 		return resource.UpdateClusterResponse{}, err
 	}
 

@@ -148,18 +148,17 @@ VKE keeps no standing credential for a customer project. Every credential is a K
 
 ### Node user data
 
-A node learns how to join its cluster from its user data. Nova keeps user data for the life of the instance and its metadata service returns it to anything on the node that asks, which can include pods. What VKE writes there therefore has to be treated as readable later.
+A node learns how to join its cluster from its user data. Nova keeps user data for the life of the instance and its metadata service returns it to anything on the node that asks, which can include pods. VKE therefore writes no secret there: no RKE2 join token, no application credential, no Keystone token. No setting changes that.
 
-| | Default | `NODE_BOOTSTRAP_TOKEN_ENABLED=true` |
-| --- | --- | --- |
-| First control-plane node | RKE2 join token, in-cluster application credential, a Keystone token for its kubeconfig push | A single-use bootstrap token |
-| Every other node | RKE2 join token | A single-use bootstrap token |
+The user data of every node, the first control-plane node included, carries one sensitive value: a single-use bootstrap token. vke-agent calls `POST /api/v1/cluster/:cluster_id/bootstrap` with it before it does anything else on the node and receives the join token. The first control-plane node also receives the in-cluster credential, and gets its own Keystone token from that credential to push the kubeconfig. The bootstrap token works once and expires after `NODE_BOOTSTRAP_TOKEN_TTL_MINUTES`, so the user data is worthless as soon as the node has started. VKE stores only the token's SHA-256, in `node_bootstrap_tokens`.
 
-With bootstrap tokens, vke-agent calls `POST /api/v1/cluster/:cluster_id/bootstrap` before it does anything else on the node and receives the join token; the first control-plane node also receives the in-cluster credential, and gets its own Keystone token from that credential to push the kubeconfig. The bootstrap token works once and expires after `NODE_BOOTSTRAP_TOKEN_TTL_MINUTES`, so the user data is worthless as soon as the node has started. VKE stores only the token's SHA-256, in `node_bootstrap_tokens`.
+This needs three things:
 
-Turn it on only after `VKE_AGENT_VERSION` points at a vke-agent release that has the `--bootstrapToken` flag. An older agent rejects the flag and the node never joins. Every new node then needs to reach the VKE API (`ENDPOINT`), not just the first control-plane node.
+- `VKE_AGENT_VERSION` has to point at a vke-agent release that has the `--bootstrapToken` flag. An older agent rejects the flag and the node never joins.
+- Every new node has to reach the VKE API (`ENDPOINT`).
+- `ENDPOINT` and `ENVOY_ENDPOINT` have to be `https` URLs, in test environments too. VKE does not create a node otherwise, and vke-agent refuses to send anything over plain `http`.
 
-Either way, the join token stays in `/etc/rancher/rke2/config.yaml` on each node, and the in-cluster credential stays in the cluster's Helm chart values and secrets. Worker nodes join with the same token as control-plane nodes.
+The join token stays in `/etc/rancher/rke2/config.yaml` on each node, and the in-cluster credential stays in the cluster's Helm chart values and secrets. Worker nodes join with the same token as control-plane nodes.
 
 ### Kubeconfig
 
@@ -192,7 +191,7 @@ VKE never removes a stored kubeconfig on its own; each push replaces the previou
 - An OpenStack project that can use Nova, Neutron, Octavia, Keystone, and Cinder
 - A Glance image referenced by `IMAGE_REF`, and a Nova key pair the nodes can use
 - A Cloudflare zone for the cluster API DNS name
-- Network access from VKE to the OpenStack endpoints, and from the new nodes back to the VKE API (`ENDPOINT`): the first control-plane node always, every node when bootstrap tokens are enabled
+- Network access from VKE to the OpenStack endpoints, and from every new node back to the VKE API (`ENDPOINT`), over HTTPS
 
 Logstash is optional. With `LOGSTASH_HOST` empty, logs go to the process stdout as JSON.
 
@@ -221,7 +220,7 @@ make migrate-up DATABASE_URL='mysql://vke:password@tcp(127.0.0.1:3306)/vke?chars
 
 Do not run `migrate-up` on a database just loaded from the current `scripts/vke.sql`. Those columns are already there, and the migration will stop on the duplicate column.
 
-When upgrading from a build that kept application credential secrets on the `clusters` table, roll out in this order: migrations, then the worker, then the API. An older worker cannot run the jobs a newer API enqueues, while a newer worker still finishes jobs that an older API enqueued. Clusters and kubeconfigs that already exist keep working. The upgrade does not clean up what older builds stored: join tokens in plain text, kubeconfigs VKE can read, and an application credential secret on each cluster row. The `migrate-legacy` command (`cmd/migrate-legacy`) converts them: run it without flags for a report of what it would change, and with `-apply` to write. It changes only what VKE stores, not the user data Nova keeps for nodes that already exist.
+When upgrading from a build that kept application credential secrets on the `clusters` table, roll out in this order: migrations, then the worker, then the API. Set `VKE_AGENT_VERSION` to a vke-agent release that has `--bootstrapToken` in the same rollout: this build writes only a bootstrap token into node user data, and an older agent cannot join with it. An older worker cannot run the jobs a newer API enqueues, while a newer worker still finishes jobs that an older API enqueued. Clusters and kubeconfigs that already exist keep working. The upgrade does not clean up what older builds stored: join tokens in plain text, kubeconfigs VKE can read, and an application credential secret on each cluster row. The `migrate-legacy` command (`cmd/migrate-legacy`) converts them: run it without flags for a report of what it would change, and with `-apply` to write. It changes only what VKE stores, not the user data Nova keeps for nodes that already exist.
 
 Start the API and the worker in two terminals:
 
@@ -281,7 +280,7 @@ VKE reads `config-${golang_env}.json` from the working directory. Set `GO_VAULT_
 | Key | Purpose |
 | --- | --- |
 | `APP_NAME`, `PORT`, `ENV`, `VERSION` | Process identity. `PORT` is the API listen port. `ENV=production` marks the production environment. |
-| `ENDPOINT` | Public base URL of this API. Nodes call it during bootstrap. |
+| `ENDPOINT` | Public base URL of this API, `https` only. Every new node calls it to redeem its bootstrap token. |
 | `MYSQL_URL` | Go MySQL DSN. |
 | `RABBITMQ_URL`, `RABBITMQ_QUEUE` | Job broker. The queue name defaults in deployments to `vke.jobs`. Both must be set or create and delete return HTTP 503. |
 | `WORKER_CONCURRENCY` | Parallel jobs per worker process. Default 8, capped at 64. |
@@ -289,19 +288,18 @@ VKE reads `config-${golang_env}.json` from the working directory. Set `GO_VAULT_
 | `PROVISION_CREDENTIAL_TTL_HOURS` | Lifetime of the credential the worker creates a cluster with. Must cover a whole create job including retries. Default 6. |
 | `DELETE_CREDENTIAL_TTL_HOURS` | Lifetime of the credential the worker deletes a cluster with, which is also how long a delete job can keep retrying. Default 48. |
 | `KUBECONFIG_REQUIRE_PUBLIC_KEY` | `true` rejects create requests without `kubeconfigPublicKey`, so VKE never stores a kubeconfig it could read for a new cluster. Default `false`. |
-| `NODE_BOOTSTRAP_TOKEN_ENABLED` | `true` writes a single-use bootstrap token into node user data instead of the join secrets. Needs a vke-agent release with `--bootstrapToken`; see [Node user data](#node-user-data). Default `false`. |
-| `NODE_BOOTSTRAP_TOKEN_TTL_MINUTES` | How long a new node has to redeem its bootstrap token, counted from the moment VKE requests the server. Default 30. |
+| `NODE_BOOTSTRAP_TOKEN_TTL_MINUTES` | How long a new node has to redeem its bootstrap token, counted from the moment VKE requests the server. Default 30. See [Node user data](#node-user-data). |
 | `IDENTITY_ENDPOINT` | Keystone. Tokens are checked with `X-Auth-Token`. |
 | `COMPUTE_ENDPOINT` | Nova. `NOVA_MICRO_VERSION` is sent on compute calls. |
 | `NETWORK_ENDPOINT` | Neutron, for ports and security groups. |
 | `LOAD_BALANCER_ENDPOINT`, `LOADBALANCER_PROVIDER` | Octavia, for the API balancer and for in-cluster Service load balancers. |
 | `BLOCK_STORAGE_ENDPOINT` | Cinder, for boot volumes and persistent volumes. |
-| `ENVOY_ENDPOINT` | Passed to the node agent as the cloud auth URL. |
+| `ENVOY_ENDPOINT` | Passed to the node agent as the cloud auth URL, `https` only. |
 | `PUBLIC_NETWORK_ID` | External network for API and Service floating IPs. |
 | `IMAGE_REF` | Glance image used for every node. |
 | `CLOUDFLARE_AUTH_TOKEN`, `CLOUDFLARE_ZONE_ID`, `CLOUDFLARE_DOMAIN` | DNS name of the cluster API. |
 | `OPENSTACK_LOADBALANCER_ADMIN_ROLE`, `OPENSTACK_USER_OR_MEMBER_ROLE` | Roles placed on the application credentials VKE creates for a cluster. `OPENSTACK_USER_OR_MEMBER_ROLE` is also the role every API caller must hold in the cluster's project; it is required, and the API refuses all tokens while it is unset. |
-| `VKE_AGENT_VERSION`, `CLUSTER_AGENT_VERSION` | [vke-agent](https://github.com/vmindtech/vke-agent) and the cluster agent installed by the bootstrap script. |
+| `VKE_AGENT_VERSION`, `CLUSTER_AGENT_VERSION` | [vke-agent](https://github.com/vmindtech/vke-agent) and the cluster agent installed by the bootstrap script. vke-agent has to be a release with `--bootstrapToken`. |
 | `CLOUD_PROVIDER_VKE_VERSION` | [cloud-provider-vke](https://github.com/vmindtech/cloud-provider-vke), the in-cluster Octavia and Cinder provider. |
 | `CLUSTER_AUTOSCALER_VERSION` | [autoscaler-vke](https://github.com/vmindtech/autoscaler-vke), the in-cluster node autoscaler. |
 | `LOGSTASH_HOST`, `LOGSTASH_PORT` | Optional UDP log shipping. Leave host empty or port `0` to log JSON to stdout. |
@@ -345,7 +343,7 @@ Release images are published as `vmindtech/vke-application` on Docker Hub. There
 
 All cluster routes are under `/api/v1`. Send the OpenStack token in the `X-Auth-Token` header; the node bootstrap route is the one exception. Successful bodies use `{ "data": ... }`. Failures use `{ "error": { "code", "message", "cluster_uuid", "project_uuid" } }`.
 
-Every cluster, kubeconfig and node group route requires a token of a project member. On each call VKE asks Keystone to validate the token and accepts it only if it is scoped to the project that owns the cluster (for create and list, the project named in the request) and carries the role set in `OPENSTACK_USER_OR_MEMBER_ROLE` for that project. Tokens of cloud administrators scoped to another project, domain-scoped, system-scoped and unscoped tokens, and read-only project users are refused. This applies to application credential tokens as well, including the per-cluster credential the in-cluster components use.
+Every cluster, kubeconfig and node group route requires a token of a project member; node bootstrap, which takes the node's single-use token instead, is the only exception. On each call VKE asks Keystone to validate the token and accepts it only if it is scoped to the project that owns the cluster (for create and list, the project named in the request) and carries the role set in `OPENSTACK_USER_OR_MEMBER_ROLE` for that project. Tokens of cloud administrators scoped to another project, domain-scoped, system-scoped and unscoped tokens, and read-only project users are refused. This applies to application credential tokens as well, including the per-cluster credential the in-cluster components use.
 
 | Status | Meaning |
 | --- | --- |

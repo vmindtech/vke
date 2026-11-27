@@ -85,6 +85,7 @@ func TestPostKubeconfigComputes_CreateResumeAndAdopt(t *testing.T) {
 				wantNames = []string{"demo-default-wg-1", "demo-default-wg-2"}
 			}
 			m.compute.EXPECT().GetServerGroup(gomock.Any(), "tok", "srvgrp-m").Return(group, nil).Times(lookups)
+			issued := expectBootstrapTokensIssued(t, m.secrets, nodeBootstrapRoleJoin, len(wantNames))
 			groups := []model.NodeGroups{
 				{NodeGroupUUID: "deleted", NodeGroupsType: NodeGroupWorkerType, NodeGroupsStatus: constants.DeletedNodeGroupStatus},
 				{NodeGroupUUID: "other", NodeGroupsType: "other"},
@@ -107,16 +108,12 @@ func TestPostKubeconfigComputes_CreateResumeAndAdopt(t *testing.T) {
 				require.NoError(t, err)
 				args := strings.Fields(string(data))
 				assert.Contains(t, args, "--initialize=false")
-				for _, value := range []string{"reg-token", "hash.vke.example.com", "v1.28.3"} {
+				for _, value := range []string{"hash.vke.example.com", "v1.28.3"} {
 					assert.Contains(t, string(data), value)
 				}
-				// A joining node never uses the in-cluster credential or a Keystone token, so neither
-				// is written to its user data.
-				for _, value := range []string{"ac-1", "app-secret"} {
-					assert.NotContains(t, string(data), value)
-				}
-				assert.Contains(t, args, "--rke2AgentVKEAPIAuthToken=", "the flag is present with an empty value")
-				assert.Contains(t, args, "--applicationCredentialKey=")
+				// The only sensitive value in a joining node's user data is its own single-use token.
+				require.Len(t, *issued, len(createdNames))
+				assertOnlyBootstrapTokenInUserData(t, string(data), (*issued)[len(createdNames)-1], "reg-token", "ac-1", "app-secret")
 				var index int
 				if _, err := fmt.Sscanf(got.Server.Name, "demo-master-%d", &index); err == nil {
 					assert.Contains(t, args, "--rke2AgentType=server")
@@ -212,6 +209,7 @@ func TestPostKubeconfigComputes_FailuresStopFinalization(t *testing.T) {
 				m.compute.EXPECT().GetServerGroup(gomock.Any(), "tok", "srvgrp-m").Return(resource.GetServerGroupResponse{}, lookupErr)
 			case "master create":
 				m.compute.EXPECT().GetServerGroup(gomock.Any(), "tok", "srvgrp-m").Return(resource.GetServerGroupResponse{}, nil)
+				expectBootstrapTokensIssued(t, m.secrets, nodeBootstrapRoleJoin, 1)
 				m.compute.EXPECT().CreateCompute(gomock.Any(), "tok", gomock.Any()).Return(resource.CreateComputeResponse{}, boom)
 			default:
 				rows["server_master"] = append(rows["server_master"], model.Resource{ResourceUUID: "demo-master-2"}, model.Resource{ResourceUUID: "demo-master-3"})
@@ -236,6 +234,7 @@ func TestPostKubeconfigComputes_FailuresStopFinalization(t *testing.T) {
 				}
 				m.nodeGroupsRepo.EXPECT().GetNodeGroupsByClusterUUID(gomock.Any(), "cid-1", "", "").Return([]model.NodeGroups{group}, readErr).Times(reads)
 				if scenario == "worker create" {
+					expectBootstrapTokensIssued(t, m.secrets, nodeBootstrapRoleJoin, 1)
 					m.compute.EXPECT().CreateCompute(gomock.Any(), "tok", gomock.Any()).Return(resource.CreateComputeResponse{}, boom)
 				}
 			}
