@@ -82,6 +82,7 @@ func TestRunDestroyCluster_FullMachineOnEmptyCluster(t *testing.T) {
 			return nil
 		}).Times(len(states))
 	m.audit.EXPECT().CreateAuditLog(gomock.Any(), gomock.Any()).Return(nil)
+	expectDestroyScrub(m, true)
 
 	require.NoError(t, svc.RunDestroyCluster(context.Background(), "caller-tok", "cid-1"))
 
@@ -191,7 +192,7 @@ func TestRunDestroyCluster_ActiveClusterRejectsCallerOutsideProject(t *testing.T
 
 func TestRunDestroyCluster_CallerCheckFailuresArePermanent(t *testing.T) {
 	for _, status := range []string{ActiveClusterStatus, DeletingClusterStatus, DeletedClusterStatus} {
-		for _, scenario := range []string{"missing token", "missing project"} {
+		for _, scenario := range []string{"no credential", "missing project"} {
 			t.Run(status+"/"+scenario, func(t *testing.T) {
 				svc, m := newClusterServiceForTest(t)
 				testutil.SetConfig(t, map[string]any{"VKE_ENCRYPTION_KEY": flowEncKey})
@@ -199,8 +200,11 @@ func TestRunDestroyCluster_CallerCheckFailuresArePermanent(t *testing.T) {
 				cluster := destroyCluster(t, constants.DeleteStateInitial)
 				cluster.ClusterStatus = status
 				callerToken := "caller-tok"
-				if scenario == "missing token" {
+				if scenario == "no credential" {
+					// neither a payload token (older builds) nor a staged delete credential: the stored
+					// application credential of the cluster must not be used as a fallback
 					callerToken = ""
+					expectNoStagedCredential(m, SecretPurposeDelete)
 				} else {
 					cluster.ClusterProjectUUID = ""
 				}

@@ -21,6 +21,9 @@ type CreateClusterRequest struct {
 	MasterInstanceFlavorUUID string   `json:"masterInstanceFlavorUUID" validate:"required"`
 	WorkerDiskSizeGB         int      `json:"workerDiskSizeGB" validate:"required,min=20"`
 	AllowedCIDRS             []string `json:"allowedCIDRs" validate:"required"`
+	// KubeconfigPublicKey is an age recipient ("age1..."). When set, VKE encrypts every kubeconfig the
+	// cluster pushes to this key and can never read it back; only the holder of the matching identity can.
+	KubeconfigPublicKey string `json:"kubeconfigPublicKey,omitempty" validate:"omitempty,max=4096"`
 }
 
 // ParseCreateClusterRequestJSON decodes the VKE create-cluster JSON once (no Fiber BodyParser quirks),
@@ -87,6 +90,7 @@ func enrichCreateClusterRequestFromJSONMap(data []byte, r *CreateClusterRequest)
 	str(&r.ClusterAPIAccess, "clusterApiAccess", "cluster_api_access", "apiAccess")
 	str(&r.WorkerInstanceFlavorUUID, "workerInstanceFlavorUUID", "worker_instance_flavor_uuid")
 	str(&r.MasterInstanceFlavorUUID, "masterInstanceFlavorUUID", "master_instance_flavor_uuid")
+	str(&r.KubeconfigPublicKey, "kubeconfigPublicKey", "kubeconfig_public_key")
 
 	intIfZero(&r.WorkerNodeGroupMinSize, "workerNodeGroupMinSize", "worker_node_group_min_size")
 	intIfZero(&r.WorkerNodeGroupMaxSize, "workerNodeGroupMaxSize", "worker_node_group_max_size")

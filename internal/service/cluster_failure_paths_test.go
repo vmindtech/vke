@@ -38,15 +38,24 @@ func TestInitCreateCluster_DependencyFailures(t *testing.T) {
 					createErr = boom
 				}
 				m.identity.EXPECT().CreateApplicationCredential(gomock.Any(), "cid-1", "tok").Return(resource.CreateApplicationCredentialResponse{Credential: resource.Credential{ID: "ac-1", Secret: "secret"}}, createErr)
+				if createErr == nil {
+					m.identity.EXPECT().CreateExpiringApplicationCredential(gomock.Any(), "tok", "vke-provision-cid-1", gomock.Any(), gomock.Any()).
+						Return(resource.CreateApplicationCredentialResponse{Credential: resource.Credential{ID: "pc-1", Secret: "provision-secret"}}, nil)
+				}
 				if stage == "encryption entropy" {
 					testutil.SwapVar(t, &rand.Reader, iotest.ErrReader(boom))
+					// the secrets cannot be sealed: both credentials are removed from Keystone again
+					m.identity.EXPECT().DeleteApplicationCredential(gomock.Any(), "tok", "ac-1").Return(nil)
+					m.identity.EXPECT().DeleteApplicationCredential(gomock.Any(), "tok", "pc-1").Return(nil)
+					m.secrets.EXPECT().DeleteSecrets(gomock.Any(), "cid-1").Return(nil)
 				}
 				if stage == "audit" {
-					m.resources.EXPECT().CreateResource(gomock.Any(), gomock.Any()).Return(nil)
+					m.secrets.EXPECT().PutSecret(gomock.Any(), gomock.Any()).Return(nil).Times(2)
+					m.resources.EXPECT().CreateResource(gomock.Any(), gomock.Any()).Return(nil).Times(2)
 					m.audit.EXPECT().CreateAuditLog(gomock.Any(), gomock.Any()).Return(boom)
 					m.clusters.EXPECT().CreateCluster(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, c *model.Cluster) error {
 						assert.Equal(t, constants.CreateStateInitial, c.CreateState)
-						assert.NotEmpty(t, c.ApplicationCredentialSecretEnc)
+						assert.Empty(t, c.ApplicationCredentialSecretEnc, "no credential secret may be written to the cluster row")
 						return nil
 					})
 				}

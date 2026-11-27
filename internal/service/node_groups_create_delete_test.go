@@ -56,11 +56,23 @@ func expectNodeGroupResources(m *nodeGroupsServiceMocks) {
 }
 
 func TestCreateNodeGroup_CreatesMinimumWorkersAndPersistsMetadata(t *testing.T) {
-	for _, labels := range [][]string{nil, {"role=worker"}} {
-		t.Run(strings.Join(labels, ","), func(t *testing.T) {
+	for _, tc := range []struct {
+		labels          []string
+		bootstrapTokens bool
+	}{{nil, false}, {[]string{"role=worker"}, false}, {[]string{"role=worker"}, true}} {
+		labels := tc.labels
+		name := strings.Join(labels, ",")
+		if tc.bootstrapTokens {
+			name += " with bootstrap tokens"
+		}
+		t.Run(name, func(t *testing.T) {
 			svc, m := newNodeGroupsServiceForTest(t)
 			computesConfig(t)
 			testutil.ChdirRepoRoot(t)
+			var issued *[]*model.NodeBootstrapToken
+			if tc.bootstrapTokens {
+				issued = expectBootstrapTokensIssued(t, m.secrets, nodeBootstrapRoleJoin, 2)
+			}
 			m.clusters.EXPECT().GetClusterByUUID(gomock.Any(), "cid-1").Return(nodeGroupsTestCluster(), nil)
 			m.identity.EXPECT().CheckAuthToken(gomock.Any(), "tok", "p1").Return(nil)
 			expectNodeGroupResources(m)
@@ -108,9 +120,21 @@ func TestCreateNodeGroup_CreatesMinimumWorkersAndPersistsMetadata(t *testing.T) 
 				if len(labels) > 0 {
 					wantLabel = labels[0]
 				}
-				for _, value := range []string{wantLabel, "dedicated=worker:NoSchedule", "reg-token", "api.example.test"} {
+				for _, value := range []string{wantLabel, "dedicated=worker:NoSchedule", "api.example.test"} {
 					assert.Contains(t, string(script), value)
 				}
+				// The caller's own Keystone token created the servers; it must not be left in their user data.
+				assert.Contains(t, strings.Fields(string(script)), "--rke2AgentVKEAPIAuthToken=")
+				if tc.bootstrapTokens {
+					require.Len(t, *issued, 2)
+					assertOnlyBootstrapTokenInUserData(t, string(script), (*issued)[index], "reg-token")
+				} else {
+					assert.Contains(t, strings.Fields(string(script)), "--rke2Token=reg-token")
+					assert.NotContains(t, string(script), "--bootstrapToken")
+				}
+			}
+			if tc.bootstrapTokens {
+				assert.NotEqual(t, (*issued)[0].TokenHash, (*issued)[1].TokenHash, "a bootstrap token is single-use: every node needs its own")
 			}
 			require.NotNil(t, saved)
 			assert.Equal(t, "ng-1", saved.NodeGroupUUID)

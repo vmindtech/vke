@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"go.uber.org/mock/gomock"
+	"gorm.io/gorm"
 
 	"github.com/vmindtech/vke/internal/model"
 	repomocks "github.com/vmindtech/vke/internal/repository/mocks"
@@ -27,6 +28,7 @@ type clusterServiceMocks struct {
 	audit          *repomocks.MockIAuditLogRepository
 	kubeconfig     *repomocks.MockIKubeconfigRepository
 	nodeGroupsRepo *repomocks.MockINodeGroupsRepository
+	secrets        *repomocks.MockISecretsRepository
 }
 
 func newClusterServiceForTest(t *testing.T) (*clusterService, *clusterServiceMocks) {
@@ -47,6 +49,7 @@ func newClusterServiceForTest(t *testing.T) (*clusterService, *clusterServiceMoc
 		audit:          repomocks.NewMockIAuditLogRepository(ctrl),
 		kubeconfig:     repomocks.NewMockIKubeconfigRepository(ctrl),
 		nodeGroupsRepo: repomocks.NewMockINodeGroupsRepository(ctrl),
+		secrets:        repomocks.NewMockISecretsRepository(ctrl),
 	}
 
 	m.repo.EXPECT().Cluster().Return(m.clusters).AnyTimes()
@@ -55,6 +58,7 @@ func newClusterServiceForTest(t *testing.T) (*clusterService, *clusterServiceMoc
 	m.repo.EXPECT().AuditLog().Return(m.audit).AnyTimes()
 	m.repo.EXPECT().Kubeconfig().Return(m.kubeconfig).AnyTimes()
 	m.repo.EXPECT().NodeGroups().Return(m.nodeGroupsRepo).AnyTimes()
+	m.repo.EXPECT().Secrets().Return(m.secrets).AnyTimes()
 
 	svc := NewClusterService(testutil.NopLogger(), m.cloudflare, m.lb, m.network, m.compute, m.nodeGroups, m.identity, m.repo).(*clusterService)
 	return svc, m
@@ -78,5 +82,35 @@ func waitClusterErrorLogged(t *testing.T, done <-chan struct{}) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("cluster error was not persisted to errors table")
+	}
+}
+
+// expectDestroyScrub registers what a finished delete must do to the cluster's secrets: drop every staged
+// credential and, for clusters created by older builds, the stored application credential secret.
+func expectDestroyScrub(m *clusterServiceMocks, legacySecret bool) {
+	m.secrets.EXPECT().DeleteSecrets(gomock.Any(), "cid-1").Return(nil)
+	if legacySecret {
+		m.clusters.EXPECT().ClearApplicationCredentialSecret(gomock.Any(), "cid-1").Return(nil)
+	}
+}
+
+// expectNoStagedCredential makes the lookup of a staged credential report that none exists.
+func expectNoStagedCredential(m *clusterServiceMocks, purpose string) {
+	m.secrets.EXPECT().GetSecret(gomock.Any(), "cid-1", purpose).Return(nil, gorm.ErrRecordNotFound)
+}
+
+// stagedSecretRow builds the cluster_secrets row VKE would have written for the credential.
+func stagedSecretRow(t *testing.T, purpose, credentialID, secret string, expiresIn time.Duration) *model.ClusterSecret {
+	t.Helper()
+	sealed, err := sealForCluster("cid-1", purpose, secret)
+	if err != nil {
+		t.Fatalf("seal staged secret: %v", err)
+	}
+	return &model.ClusterSecret{
+		ClusterUUID:  "cid-1",
+		Purpose:      purpose,
+		CredentialID: credentialID,
+		SecretEnc:    sealed,
+		ExpiresAt:    time.Now().Add(expiresIn),
 	}
 }

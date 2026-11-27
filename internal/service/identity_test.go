@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/spf13/viper"
@@ -270,4 +273,116 @@ func TestIdentity_TransportFailure(t *testing.T) {
 	require.ErrorIs(t, err, boom)
 	// Keystone never answered, so this is not a verdict on the token: a delete job must stay retryable.
 	assert.NotErrorIs(t, err, ErrAuthTokenRejected)
+}
+
+func TestRedactIdentityResponseBody(t *testing.T) {
+	t.Run("redacts nested secrets", func(t *testing.T) {
+		in := []byte(`{"error":{"code":401,"message":"denied"},"application_credential":{"id":"ac-1","secret":"s3cr3t"},"token":"tok-value"}`)
+		got := redactIdentityResponseBody(in)
+		assert.NotContains(t, got, "s3cr3t")
+		assert.NotContains(t, got, "tok-value")
+		assert.Contains(t, got, "[REDACTED]")
+		assert.Contains(t, got, "denied")
+	})
+	t.Run("omits unparseable body", func(t *testing.T) {
+		assert.Equal(t, "[unparseable body omitted]", redactIdentityResponseBody([]byte(`{not-json`)))
+	})
+	t.Run("empty body", func(t *testing.T) {
+		assert.Equal(t, "", redactIdentityResponseBody(nil))
+		assert.Equal(t, "", redactIdentityResponseBody([]byte{}))
+	})
+	t.Run("truncates before parse", func(t *testing.T) {
+		// Oversized non-JSON should still be omitted after truncation (truncated JSON is invalid).
+		big := make([]byte, identityLogBodyMax+100)
+		for i := range big {
+			big[i] = 'a'
+		}
+		assert.Equal(t, "[unparseable body omitted]", redactIdentityResponseBody(big))
+	})
+}
+
+func TestAuthenticateWithApplicationCredential_LogsStatusWithoutLeakingSecret(t *testing.T) {
+	serviceHTTPServer(t, serviceHTTPStep{
+		method: "POST", uri: "/v3/auth/tokens", status: 401,
+		body: `{"error":{"message":"Unauthorized","secret":"should-not-matter"}}`,
+	})
+	svc := NewIdentityService(testutil.NopLogger())
+	got, err := svc.AuthenticateWithApplicationCredential(context.Background(), "ac-1", "secret")
+	require.ErrorContains(t, err, "401")
+	assert.Empty(t, got)
+	assert.NotContains(t, err.Error(), "should-not-matter")
+	assert.NotContains(t, err.Error(), "secret")
+}
+
+func TestCreateExpiringApplicationCredential(t *testing.T) {
+	expiresAt := time.Now().Add(6 * time.Hour)
+	serviceHTTPServer(t, identityTokenStep(t), serviceHTTPStep{
+		method: "POST", uri: "/v3/users/user-1/application_credentials", status: 201,
+		body: `{"application_credential":{"id":"pc-1","secret":"returned-secret"}}`,
+		check: func(r *http.Request) {
+			raw, err := io.ReadAll(r.Body)
+			if !assert.NoError(t, err) {
+				return
+			}
+			// left at Keystone's default (restricted): the credential cannot mint or delete other credentials
+			assert.NotContains(t, string(raw), "unrestricted")
+			var body request.CreateApplicationCredentialRequest
+			if assert.NoError(t, json.Unmarshal(raw, &body)) {
+				assert.Equal(t, "vke-provision-cid-1", body.ApplicationCredential.Name)
+				assert.Equal(t, expiresAt.UTC().Format("2006-01-02T15:04:05Z"), body.ApplicationCredential.ExpiresAt,
+					"Keystone, not VKE, must be what ends the credential")
+				assert.Len(t, body.ApplicationCredential.Secret, 64, "256 random bits, hex encoded")
+				assert.Equal(t, []map[string]string{{"name": "load-balancer_admin"}, {"name": "member"}}, body.ApplicationCredential.Roles)
+			}
+		},
+	})
+	svc := NewIdentityService(testutil.NopLogger())
+	got, err := svc.CreateExpiringApplicationCredential(context.Background(), "tok", "vke-provision-cid-1", "desc", expiresAt)
+	require.NoError(t, err)
+	assert.Equal(t, "pc-1", got.Credential.ID)
+	assert.Equal(t, "returned-secret", got.Credential.Secret)
+}
+
+func TestCreateExpiringApplicationCredential_RejectsPastExpiry(t *testing.T) {
+	serviceHTTPServer(t) // no request may be sent
+	svc := NewIdentityService(testutil.NopLogger())
+	_, err := svc.CreateExpiringApplicationCredential(context.Background(), "tok", "vke-provision-cid-1", "desc", time.Now().Add(-time.Minute))
+	require.ErrorContains(t, err, "must be in the future")
+}
+
+// The in-cluster credential keeps no expiry: the cluster needs it for as long as it lives.
+func TestCreateApplicationCredential_HasNoExpiry(t *testing.T) {
+	serviceHTTPServer(t, identityTokenStep(t), serviceHTTPStep{
+		method: "POST", uri: "/v3/users/user-1/application_credentials", status: 201,
+		body: `{"application_credential":{"id":"ac-1","secret":"returned-secret"}}`,
+		check: func(r *http.Request) {
+			raw, err := io.ReadAll(r.Body)
+			if assert.NoError(t, err) {
+				assert.NotContains(t, string(raw), "expires_at")
+			}
+		},
+	})
+	svc := NewIdentityService(testutil.NopLogger())
+	_, err := svc.CreateApplicationCredential(context.Background(), "cid-1", "tok")
+	require.NoError(t, err)
+}
+
+func TestAuthenticateWithApplicationCredential_RejectedCredential(t *testing.T) {
+	for _, tc := range []struct {
+		status   int
+		rejected bool
+	}{
+		{401, true},  // wrong secret, expired or revoked
+		{404, true},  // credential no longer exists
+		{403, false}, // policy problem, not a dead credential
+		{503, false}, // Keystone unavailable: retry
+	} {
+		t.Run(fmt.Sprint(tc.status), func(t *testing.T) {
+			serviceHTTPServer(t, serviceHTTPStep{method: "POST", uri: "/v3/auth/tokens", status: tc.status, body: `{}`})
+			svc := NewIdentityService(testutil.NopLogger())
+			_, err := svc.AuthenticateWithApplicationCredential(context.Background(), "ac-1", "secret")
+			require.Error(t, err)
+			assert.Equal(t, tc.rejected, errors.Is(err, ErrApplicationCredentialRejected))
+		})
+	}
 }

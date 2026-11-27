@@ -14,9 +14,10 @@ const (
 	ErrAuthTokenMissing     = "Authentication token is missing"
 	ErrAuthTokenRejected    = "auth token rejected for project"
 	// Reasons a token is rejected; each is reported together with ErrAuthTokenRejected.
-	ErrAuthTokenNotAccepted      = "auth token is not accepted by the identity service"
-	ErrAuthTokenProjectMismatch  = "auth token is not scoped to the project"
-	ErrAuthTokenNotProjectMember = "auth token user is not a member of the project"
+	ErrAuthTokenNotAccepted          = "auth token is not accepted by the identity service"
+	ErrAuthTokenProjectMismatch      = "auth token is not scoped to the project"
+	ErrAuthTokenNotProjectMember     = "auth token user is not a member of the project"
+	ErrApplicationCredentialRejected = "application credential rejected"
 
 	// Cluster Creation Errors
 	ErrClusterCreateFailed   = "Cluster creation process failed"
@@ -111,6 +112,8 @@ const (
 	ErrClusterNameAlreadyExists = "cluster name already exists"
 	// ErrDestroyClusterPermanent is a non-retryable CLUSTER_DELETE failure (missing credentials, bad config).
 	ErrDestroyClusterPermanent = "cluster deletion cannot be retried"
+	// ErrProvisionCredentialUnavailable is a non-retryable CLUSTER_CREATE failure (provision credential expired, revoked or scrubbed).
+	ErrProvisionCredentialUnavailable = "cluster provision credential is no longer available"
 )
 
 // Error Categories for better organization

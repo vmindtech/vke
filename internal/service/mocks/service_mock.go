@@ -12,6 +12,7 @@ package mocks
 import (
 	context "context"
 	reflect "reflect"
+	time "time"
 
 	request "github.com/vmindtech/vke/internal/dto/request"
 	resource "github.com/vmindtech/vke/internal/dto/resource"
@@ -256,6 +257,49 @@ func (mr *MockIClusterServiceMockRecorder) InitCreateCluster(ctx, authToken, req
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "InitCreateCluster", reflect.TypeOf((*MockIClusterService)(nil).InitCreateCluster), ctx, authToken, req, clusterUUID)
 }
 
+// IssueDeleteCredential mocks base method.
+func (m *MockIClusterService) IssueDeleteCredential(ctx context.Context, authToken, clusterID string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "IssueDeleteCredential", ctx, authToken, clusterID)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// IssueDeleteCredential indicates an expected call of IssueDeleteCredential.
+func (mr *MockIClusterServiceMockRecorder) IssueDeleteCredential(ctx, authToken, clusterID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "IssueDeleteCredential", reflect.TypeOf((*MockIClusterService)(nil).IssueDeleteCredential), ctx, authToken, clusterID)
+}
+
+// RedeemNodeBootstrapToken mocks base method.
+func (m *MockIClusterService) RedeemNodeBootstrapToken(ctx context.Context, clusterID, token string) (resource.NodeBootstrapResponse, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RedeemNodeBootstrapToken", ctx, clusterID, token)
+	ret0, _ := ret[0].(resource.NodeBootstrapResponse)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// RedeemNodeBootstrapToken indicates an expected call of RedeemNodeBootstrapToken.
+func (mr *MockIClusterServiceMockRecorder) RedeemNodeBootstrapToken(ctx, clusterID, token any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RedeemNodeBootstrapToken", reflect.TypeOf((*MockIClusterService)(nil).RedeemNodeBootstrapToken), ctx, clusterID, token)
+}
+
+// RevokeClusterCredentials mocks base method.
+func (m *MockIClusterService) RevokeClusterCredentials(ctx context.Context, authToken, clusterID string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RevokeClusterCredentials", ctx, authToken, clusterID)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// RevokeClusterCredentials indicates an expected call of RevokeClusterCredentials.
+func (mr *MockIClusterServiceMockRecorder) RevokeClusterCredentials(ctx, authToken, clusterID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RevokeClusterCredentials", reflect.TypeOf((*MockIClusterService)(nil).RevokeClusterCredentials), ctx, authToken, clusterID)
+}
+
 // RunCreateCluster mocks base method.
 func (m *MockIClusterService) RunCreateCluster(ctx context.Context, clusterUUID string) error {
 	m.ctrl.T.Helper()
@@ -271,17 +315,17 @@ func (mr *MockIClusterServiceMockRecorder) RunCreateCluster(ctx, clusterUUID any
 }
 
 // RunDestroyCluster mocks base method.
-func (m *MockIClusterService) RunDestroyCluster(ctx context.Context, authToken, clusterID string) error {
+func (m *MockIClusterService) RunDestroyCluster(ctx context.Context, legacyCallerToken, clusterID string) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "RunDestroyCluster", ctx, authToken, clusterID)
+	ret := m.ctrl.Call(m, "RunDestroyCluster", ctx, legacyCallerToken, clusterID)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // RunDestroyCluster indicates an expected call of RunDestroyCluster.
-func (mr *MockIClusterServiceMockRecorder) RunDestroyCluster(ctx, authToken, clusterID any) *gomock.Call {
+func (mr *MockIClusterServiceMockRecorder) RunDestroyCluster(ctx, legacyCallerToken, clusterID any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RunDestroyCluster", reflect.TypeOf((*MockIClusterService)(nil).RunDestroyCluster), ctx, authToken, clusterID)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RunDestroyCluster", reflect.TypeOf((*MockIClusterService)(nil).RunDestroyCluster), ctx, legacyCallerToken, clusterID)
 }
 
 // UpdateCluster mocks base method.
@@ -1311,6 +1355,21 @@ func (m *MockIIdentityService) CreateApplicationCredential(ctx context.Context, 
 func (mr *MockIIdentityServiceMockRecorder) CreateApplicationCredential(ctx, clusterUUID, authToken any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateApplicationCredential", reflect.TypeOf((*MockIIdentityService)(nil).CreateApplicationCredential), ctx, clusterUUID, authToken)
+}
+
+// CreateExpiringApplicationCredential mocks base method.
+func (m *MockIIdentityService) CreateExpiringApplicationCredential(ctx context.Context, authToken, name, description string, expiresAt time.Time) (resource.CreateApplicationCredentialResponse, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CreateExpiringApplicationCredential", ctx, authToken, name, description, expiresAt)
+	ret0, _ := ret[0].(resource.CreateApplicationCredentialResponse)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// CreateExpiringApplicationCredential indicates an expected call of CreateExpiringApplicationCredential.
+func (mr *MockIIdentityServiceMockRecorder) CreateExpiringApplicationCredential(ctx, authToken, name, description, expiresAt any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateExpiringApplicationCredential", reflect.TypeOf((*MockIIdentityService)(nil).CreateExpiringApplicationCredential), ctx, authToken, name, description, expiresAt)
 }
 
 // DeleteApplicationCredential mocks base method.

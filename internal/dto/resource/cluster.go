@@ -50,6 +50,18 @@ type DestroyCluster struct {
 type GetKubeConfigResponse struct {
 	ClusterUUID string `json:"cluster_uuid"`
 	KubeConfig  string `json:"kubeconfig"`
+	// Encryption is "age" when KubeConfig is an armored age file encrypted to the cluster's kubeconfig
+	// public key (VKE cannot decrypt it), and empty when KubeConfig is the base64 kubeconfig itself.
+	Encryption string `json:"encryption,omitempty"`
+}
+
+// NodeBootstrapResponse is what a new node receives in exchange for the bootstrap token in its user data.
+type NodeBootstrapResponse struct {
+	RKE2Token string `json:"rke2Token"`
+	// The in-cluster application credential; set only for the first master, which installs the
+	// components that use it.
+	ApplicationCredentialID     string `json:"applicationCredentialId,omitempty"`
+	ApplicationCredentialSecret string `json:"applicationCredentialSecret,omitempty"`
 }
 
 type GetClusterErrorsResponse struct {

@@ -35,7 +35,8 @@ func GenerateUserDataFromTemplate(
 	applicationCredentialID,
 	applicationCredentialKey,
 	clusterAgentVersion,
-	loadBalancerFloatingNetworkID string,
+	loadBalancerFloatingNetworkID,
+	bootstrapToken string,
 ) (string, error) {
 	shFile := "scripts/rke2-init-sh.tpl"
 	t, err := template.ParseFiles(shFile)
@@ -66,6 +67,7 @@ func GenerateUserDataFromTemplate(
 		"clusterAgentVersion":           clusterAgentVersion,
 		"loadBalancerFloatingNetworkID": loadBalancerFloatingNetworkID,
 		"rke2NodeTaints":                rke2NodeTaints,
+		"bootstrapToken":                bootstrapToken,
 	}); err != nil {
 		return "", err
 	}

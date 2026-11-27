@@ -31,6 +31,9 @@ type Cluster struct {
 	ClusterSharedSecurityGroup   string         `json:"cluster_shared_security_group" gorm:"type:varchar(50)"`
 	ApplicationCredentialID      string         `json:"application_credential_id" gorm:"type:varchar(36)"`
 	ApplicationCredentialSecretEnc string       `json:"-" gorm:"column:application_credential_secret_enc;type:text"`
+	// KubeconfigPublicKey is the age recipient the cluster's kubeconfigs are encrypted to; empty for
+	// clusters created without one.
+	KubeconfigPublicKey          string         `json:"-" gorm:"column:kubeconfig_public_key;type:text"`
 	CreateState                  string         `json:"create_state" gorm:"column:create_state;type:enum('INITIAL','LOADBALANCER','FLOATING_IP','SECURITY_GROUPS','SERVER_GROUPS','PORTS','COMPUTES','DNS','KUBECONFIG','COMPLETED')"`
 	DeleteState                  string         `json:"delete_state" gorm:"column:delete_state;type:enum('INITIAL','LOADBALANCER','DNS','FLOATING_IP','NODES','PORTS','SECURITY_GROUPS','CREDENTIALS','COMPLETED')"`
 }

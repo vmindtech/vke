@@ -85,7 +85,8 @@ func main() {
 	iResourcesRepository := repository.NewResourcesRepository(mysqlInstance)
 	iErrorRepository := repository.NewErrorRepository(mysqlInstance)
 	iJobsRepository := repository.NewJobsRepository(mysqlInstance)
-	iRepository := repository.NewRepository(mysqlInstance, iClusterRepository, iAuditRepository, iKubeConfigRepository, iNodeGroupsRepository, iResourcesRepository, iErrorRepository, iJobsRepository)
+	iSecretsRepository := repository.NewSecretsRepository(mysqlInstance)
+	iRepository := repository.NewRepository(mysqlInstance, iClusterRepository, iAuditRepository, iKubeConfigRepository, iNodeGroupsRepository, iResourcesRepository, iErrorRepository, iJobsRepository, iSecretsRepository)
 
 	// services
 	iIdentityService := service.NewIdentityService(logger)
@@ -133,6 +134,8 @@ func main() {
 		<-c
 		cancelJobs()
 	}()
+
+	go runSecretReaper(consumeCtx, logger, iRepository, secretReaperInterval)
 
 	sem := make(chan struct{}, conc)
 	var ackMu sync.Mutex // amqp Channel is not safe for concurrent Ack
@@ -313,13 +316,22 @@ func handleDelivery(
 		if err := clusterSvc.RunCreateCluster(ctx, createPayload.ClusterUUID); err != nil {
 			if errors.Is(err, service.ErrStaleCreateClusterJob) {
 				_ = repo.Jobs().MarkJobSucceeded(ctx, job.JobUUID)
+				discardCreateCredentials(ctx, entry, repo, createPayload.ClusterUUID)
 				entry.WithError(err).Warn("stale create queue message (cluster gone); ack without retry")
 				return false, 0, nil
 			}
 			// Kubeconfig never arrived: retrying the whole job every N minutes is harmful (log spam, no benefit).
 			if errors.Is(err, service.ErrKubeconfigTimeout) {
 				_ = repo.Jobs().MarkJobFailed(ctx, job.JobUUID, err.Error(), time.Now(), job.MaxAttempts)
+				discardCreateCredentials(ctx, entry, repo, createPayload.ClusterUUID)
 				entry.WithError(err).Error("cluster create: kubeconfig wait exceeded; job failed without retry")
+				return false, 0, err
+			}
+			// The provision credential expired or is gone: no retry can authenticate again.
+			if errors.Is(err, service.ErrProvisionCredentialUnavailable) {
+				_ = repo.Jobs().MarkJobFailed(ctx, job.JobUUID, err.Error(), time.Now(), job.MaxAttempts)
+				discardCreateCredentials(ctx, entry, repo, createPayload.ClusterUUID)
+				entry.WithError(err).Error("cluster create: provision credential unavailable; job failed without retry")
 				return false, 0, err
 			}
 			attempts := job.Attempts + 1
@@ -327,6 +339,7 @@ func handleDelivery(
 			next := time.Now().Add(backoff)
 			if attempts >= job.MaxAttempts {
 				_ = repo.Jobs().MarkJobFailed(ctx, job.JobUUID, err.Error(), next, attempts)
+				discardCreateCredentials(ctx, entry, repo, createPayload.ClusterUUID)
 				entry.WithError(err).WithField("attempts", attempts).Error("cluster create job failed permanently")
 				return false, 0, err
 			}
@@ -339,16 +352,19 @@ func handleDelivery(
 		return false, 0, nil
 
 	case "CLUSTER_DELETE":
+		// Jobs enqueued by this build carry no token: RunDestroyCluster works with the delete credential
+		// staged when the delete was requested. Only payloads from older builds still hold the caller's token.
 		authToken, tokenErr := deleteJobAuthToken(deletePayload)
 		if tokenErr != nil {
 			entry.WithError(tokenErr).Warn("could not recover caller auth token from delete job payload")
 		}
-		// RunDestroyCluster checks this caller token against the cluster project before any request, in every status.
 		if err := clusterSvc.RunDestroyCluster(ctx, authToken, deletePayload.ClusterID); err != nil {
 			attempts := job.Attempts + 1
 			if isDeleteJobPermanent(err, attempts, job.MaxAttempts) {
 				_ = repo.Jobs().MarkJobFailed(ctx, job.JobUUID, err.Error(), time.Now(), attempts)
 				scrubDeleteJobToken(ctx, entry, repo, job.JobUUID)
+				// Nothing will use the credential until the delete is requested again, which issues a new one.
+				discardDeleteCredential(ctx, entry, repo, deletePayload.ClusterID)
 				persistDeleteJobFailure(ctx, entry, repo, clusterLogID)
 				entry.WithError(err).WithFields(logrus.Fields{
 					"attempts":  attempts,
@@ -408,6 +424,61 @@ func persistDeleteJobFailure(ctx context.Context, logger *logrus.Entry, repo rep
 	})
 	if recErr != nil {
 		logger.WithError(recErr).Warn("failed to persist cluster delete failure")
+	}
+}
+
+// discardCreateCredentials drops the staged create-time credentials of a create job that will not run again.
+func discardCreateCredentials(ctx context.Context, logger *logrus.Entry, repo repository.IRepository, clusterUUID string) {
+	if strings.TrimSpace(clusterUUID) == "" {
+		return
+	}
+	if err := repo.Secrets().DeleteSecrets(ctx, clusterUUID, service.SecretPurposeProvision, service.SecretPurposeCluster); err != nil {
+		logger.WithError(err).Warn("failed to discard staged create credentials; they expire on their own")
+	}
+}
+
+// discardDeleteCredential drops the staged delete credential of a delete job that failed permanently.
+func discardDeleteCredential(ctx context.Context, logger *logrus.Entry, repo repository.IRepository, clusterUUID string) {
+	if strings.TrimSpace(clusterUUID) == "" {
+		return
+	}
+	if err := repo.Secrets().DeleteSecrets(ctx, clusterUUID, service.SecretPurposeDelete); err != nil {
+		logger.WithError(err).Warn("failed to discard staged delete credential; it expires on its own")
+	}
+}
+
+// secretReaperInterval is how often expired staged credentials are removed. Expiry is also enforced on
+// every read, so the interval only bounds how long an expired ciphertext stays on disk.
+const secretReaperInterval = 5 * time.Minute
+
+// runSecretReaper deletes staged credentials past their expiry until ctx is cancelled. The statement is
+// idempotent, so several workers can run it at once.
+func runSecretReaper(ctx context.Context, logger *logrus.Logger, repo repository.IRepository, interval time.Duration) {
+	reapExpiredSecrets(ctx, logger, repo)
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			reapExpiredSecrets(ctx, logger, repo)
+		}
+	}
+}
+
+func reapExpiredSecrets(ctx context.Context, logger *logrus.Logger, repo repository.IRepository) {
+	now := time.Now()
+	if n, err := repo.Secrets().DeleteExpiredSecrets(ctx, now); err != nil {
+		logger.WithError(err).Warn("secret reaper: failed to delete expired staged credentials")
+	} else if n > 0 {
+		logger.WithField("count", n).Info("secret reaper: deleted expired staged credentials")
+	}
+	// A token left here was never redeemed: its node did not start, or failed before reaching VKE.
+	if n, err := repo.Secrets().DeleteExpiredBootstrapTokens(ctx, now); err != nil {
+		logger.WithError(err).Warn("secret reaper: failed to delete expired node bootstrap tokens")
+	} else if n > 0 {
+		logger.WithField("count", n).Info("secret reaper: deleted expired node bootstrap tokens")
 	}
 }
 

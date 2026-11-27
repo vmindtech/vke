@@ -22,7 +22,8 @@ func InitRoute(l *logrus.Logger, mysqlInstance mysqldb.IMysqlInstance) route.IRo
 	iResourcesRepository := repository.NewResourcesRepository(mysqlInstance)
 	iErrorRepository := repository.NewErrorRepository(mysqlInstance)
 	iJobsRepository := repository.NewJobsRepository(mysqlInstance)
-	iRepository := repository.NewRepository(mysqlInstance, iClusterRepository, iAuditRepository, iKubeConfigRepository, iNodeGroupsRepository, iResourcesRepository, iErrorRepository, iJobsRepository)
+	iSecretsRepository := repository.NewSecretsRepository(mysqlInstance)
+	iRepository := repository.NewRepository(mysqlInstance, iClusterRepository, iAuditRepository, iKubeConfigRepository, iNodeGroupsRepository, iResourcesRepository, iErrorRepository, iJobsRepository, iSecretsRepository)
 
 	iIdentityService := service.NewIdentityService(l)
 	iNetworkService := service.NewNetworkService(l)

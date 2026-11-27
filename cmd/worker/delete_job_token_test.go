@@ -28,6 +28,7 @@ type deleteDeliveryMocks struct {
 	jobs     *repomocks.MockIJobsRepository
 	clusters *repomocks.MockIClusterRepository
 	errs     *repomocks.MockIErrorRepository
+	secrets  *repomocks.MockISecretsRepository
 	svc      *svcmocks.MockIClusterService
 }
 
@@ -40,11 +41,13 @@ func newDeleteDelivery(t *testing.T, status string) (deleteDeliveryMocks, amqp.D
 		jobs:     repomocks.NewMockIJobsRepository(ctrl),
 		clusters: repomocks.NewMockIClusterRepository(ctrl),
 		errs:     repomocks.NewMockIErrorRepository(ctrl),
+		secrets:  repomocks.NewMockISecretsRepository(ctrl),
 		svc:      svcmocks.NewMockIClusterService(ctrl),
 	}
 	m.repo.EXPECT().Jobs().Return(m.jobs).AnyTimes()
 	m.repo.EXPECT().Cluster().Return(m.clusters).AnyTimes()
 	m.repo.EXPECT().Error().Return(m.errs).AnyTimes()
+	m.repo.EXPECT().Secrets().Return(m.secrets).AnyTimes()
 
 	tokenEnc, err := utils.EncryptAESGCM(utils.DeriveKeySHA256("worker-test-key"), "caller-tok")
 	require.NoError(t, err)
@@ -87,6 +90,8 @@ func TestHandleDelivery_DeletePermanentFailureScrubsCallerToken(t *testing.T) {
 	gomock.InOrder(
 		m.jobs.EXPECT().MarkJobFailed(gomock.Any(), "job-1", gomock.Any(), gomock.Any(), 1).Return(nil),
 		m.jobs.EXPECT().ScrubJobAuthToken(gomock.Any(), "job-1").Return(nil),
+		// a delete that will not run again has no use for its staged credential
+		m.secrets.EXPECT().DeleteSecrets(gomock.Any(), "cid-1", service.SecretPurposeDelete).Return(nil),
 	)
 	m.errs.EXPECT().CreateError(gomock.Any(), gomock.Any()).Return(nil)
 

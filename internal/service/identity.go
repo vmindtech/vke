@@ -3,12 +3,15 @@ package service
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/sirupsen/logrus"
@@ -36,9 +39,14 @@ func rejectToken(reason error, detail string) error {
 	return fmt.Errorf("%w: %w: %s", ErrAuthTokenRejected, reason, detail)
 }
 
+// ErrApplicationCredentialRejected means Keystone refused an application credential (401/404): it has
+// expired, was revoked, or never existed. Retrying with the same credential cannot succeed.
+var ErrApplicationCredentialRejected = errors.New(constants.ErrApplicationCredentialRejected)
+
 type IIdentityService interface {
 	CheckAuthToken(ctx context.Context, authToken, projectID string) error
 	CreateApplicationCredential(ctx context.Context, clusterUUID, authToken string) (resource.CreateApplicationCredentialResponse, error)
+	CreateExpiringApplicationCredential(ctx context.Context, authToken, name, description string, expiresAt time.Time) (resource.CreateApplicationCredentialResponse, error)
 	DeleteApplicationCredential(ctx context.Context, authToken, projectID string) error
 	AuthenticateWithApplicationCredential(ctx context.Context, applicationCredentialID, applicationCredentialSecret string) (string, error)
 }
@@ -52,6 +60,61 @@ func NewIdentityService(logger *logrus.Logger) IIdentityService {
 	return &identityService{
 		logger: logger,
 		client: CreateHTTPClient(),
+	}
+}
+
+const identityLogBodyMax = 2048
+
+// redactIdentityResponseBody prepares a Keystone/OpenStack response body for structured logs:
+// truncates to identityLogBodyMax, redacts sensitive JSON fields, and omits unparseable bodies.
+func redactIdentityResponseBody(body []byte) string {
+	if len(body) == 0 {
+		return ""
+	}
+	limited := body
+	if len(limited) > identityLogBodyMax {
+		limited = limited[:identityLogBodyMax]
+	}
+	var v any
+	if err := json.Unmarshal(limited, &v); err != nil {
+		return "[unparseable body omitted]"
+	}
+	redactSensitiveJSON(v)
+	out, err := json.Marshal(v)
+	if err != nil {
+		return "[unparseable body omitted]"
+	}
+	return string(out)
+}
+
+func isSensitiveJSONKey(key string) bool {
+	k := strings.ToLower(strings.TrimSpace(key))
+	switch k {
+	case "secret", "password", "token", "auth_token", "private_key", "application_credential":
+		return true
+	}
+	for _, part := range []string{"secret", "password", "token", "credential", "private_key"} {
+		if strings.Contains(k, part) {
+			return true
+		}
+	}
+	return false
+}
+
+func redactSensitiveJSON(v any) {
+	switch t := v.(type) {
+	case map[string]any:
+		for k, val := range t {
+			if isSensitiveJSONKey(k) {
+				t[k] = "[REDACTED]"
+				continue
+			}
+			redactSensitiveJSON(val)
+		}
+	case []any:
+		for _, item := range t {
+			redactSensitiveJSON(item)
+		}
 	}
 }
 
@@ -109,8 +172,9 @@ func tokenHasRole(token resource.Token, role string) bool {
 	return false
 }
 
-// validateToken asks Keystone for the token's own user, scope and roles. Every token may validate itself
-// (Keystone's token_subject rule), so VKE needs no identity of its own to do this.
+// validateToken is the single Keystone introspection entry point: it asks Keystone for the token's own
+// user, scope and roles, and every caller-token check and user-id lookup goes through it. Every token may
+// validate itself (Keystone's token_subject rule), so VKE needs no identity of its own to do this.
 func (i *identityService) validateToken(ctx context.Context, authToken string) (resource.Token, error) {
 	token := strings.Clone(authToken)
 	// nocatalog: the service catalog is by far the largest part of the answer and nothing here reads it.
@@ -130,6 +194,11 @@ func (i *identityService) validateToken(ctx context.Context, authToken string) (
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, identityLogBodyMax))
+		i.logger.WithFields(logrus.Fields{
+			"statusCode": resp.StatusCode,
+			"body":       redactIdentityResponseBody(body),
+		}).Error("failed to fetch token details")
 		switch resp.StatusCode {
 		case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
 			return resource.Token{}, rejectToken(ErrAuthTokenNotAccepted, fmt.Sprintf("failed to check auth token, status code: %v, error msg: %v", resp.StatusCode, resp.Status))
@@ -138,9 +207,7 @@ func (i *identityService) validateToken(ctx context.Context, authToken string) (
 	}
 
 	var respDecoder resource.GetTokenDetailsResponse
-
-	err = json.NewDecoder(resp.Body).Decode(&respDecoder)
-	if err != nil {
+	if err := json.NewDecoder(resp.Body).Decode(&respDecoder); err != nil {
 		i.logger.WithError(err).Error("failed to decode response")
 		return resource.Token{}, err
 	}
@@ -160,20 +227,52 @@ func (i *identityService) GetTokenDetail(ctx context.Context, authToken string) 
 }
 
 func (i *identityService) CreateApplicationCredential(ctx context.Context, clusterUUID, authToken string) (resource.CreateApplicationCredentialResponse, error) {
-	token := strings.Clone(authToken)
-	GenerateSecret := uuid.New().String()
-	createApplicationCredentialReq := &request.CreateApplicationCredentialRequest{
-		ApplicationCredential: request.ApplicationCredential{
-			Name:        fmt.Sprintf("credential-for-vke-%s-cluster", clusterUUID),
-			Secret:      GenerateSecret,
-			Description: "Application Credential for VKE cluster",
-			Roles: []map[string]string{
-				{"name": config.GlobalConfig.GetOpenstackRolesConfig().OpenstackLoadbalancerRole},
-				{"name": config.GlobalConfig.GetOpenstackRolesConfig().OpenstackMemberOrUserRole},
-			},
-		},
+	return i.createApplicationCredential(ctx, authToken, request.ApplicationCredential{
+		Name:        fmt.Sprintf("credential-for-vke-%s-cluster", clusterUUID),
+		Secret:      uuid.New().String(),
+		Description: "Application Credential for VKE cluster",
+		Roles:       applicationCredentialRoles(),
+	})
+}
+
+// CreateExpiringApplicationCredential creates a credential that Keystone itself stops honouring at
+// expiresAt. VKE uses these for its own work on a project (cluster provisioning, cluster deletion), so
+// a copy that outlives VKE's cleanup — in a backup, a log, a stolen row — is dead on its own.
+func (i *identityService) CreateExpiringApplicationCredential(ctx context.Context, authToken, name, description string, expiresAt time.Time) (resource.CreateApplicationCredentialResponse, error) {
+	if !expiresAt.After(time.Now()) {
+		return resource.CreateApplicationCredentialResponse{}, fmt.Errorf("application credential expiry must be in the future")
 	}
-	data, err := json.Marshal(createApplicationCredentialReq)
+	secret, err := randomCredentialSecret()
+	if err != nil {
+		return resource.CreateApplicationCredentialResponse{}, err
+	}
+	return i.createApplicationCredential(ctx, authToken, request.ApplicationCredential{
+		Name:        name,
+		Secret:      secret,
+		Description: description,
+		Roles:       applicationCredentialRoles(),
+		ExpiresAt:   expiresAt.UTC().Format("2006-01-02T15:04:05Z"),
+	})
+}
+
+func applicationCredentialRoles() []map[string]string {
+	return []map[string]string{
+		{"name": config.GlobalConfig.GetOpenstackRolesConfig().OpenstackLoadbalancerRole},
+		{"name": config.GlobalConfig.GetOpenstackRolesConfig().OpenstackMemberOrUserRole},
+	}
+}
+
+func randomCredentialSecret() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("generate application credential secret: %w", err)
+	}
+	return hex.EncodeToString(b), nil
+}
+
+func (i *identityService) createApplicationCredential(ctx context.Context, authToken string, credential request.ApplicationCredential) (resource.CreateApplicationCredentialResponse, error) {
+	token := strings.Clone(authToken)
+	data, err := json.Marshal(&request.CreateApplicationCredentialRequest{ApplicationCredential: credential})
 	if err != nil {
 		i.logger.WithError(err).Error("failed to marshal request")
 		return resource.CreateApplicationCredentialResponse{}, err
@@ -200,17 +299,21 @@ func (i *identityService) CreateApplicationCredential(ctx context.Context, clust
 		return resource.CreateApplicationCredentialResponse{}, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusCreated {
-		return resource.CreateApplicationCredentialResponse{}, fmt.Errorf("failed to create application credential, status code: %v, error msg: %v", resp.StatusCode, resp.Status)
-	}
-
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		i.logger.WithError(err).Error("failed to read response body")
 		return resource.CreateApplicationCredentialResponse{}, err
 	}
+	if resp.StatusCode != http.StatusCreated {
+		i.logger.WithFields(logrus.Fields{
+			"statusCode":     resp.StatusCode,
+			"credentialName": credential.Name,
+			"body":           redactIdentityResponseBody(body),
+		}).Error("failed to create application credential")
+		return resource.CreateApplicationCredentialResponse{}, fmt.Errorf("failed to create application credential, status code: %v, error msg: %v", resp.StatusCode, resp.Status)
+	}
 	var respDecoder resource.CreateApplicationCredentialResponse
-	err = json.Unmarshal([]byte(body), &respDecoder)
+	err = json.Unmarshal(body, &respDecoder)
 	if err != nil {
 		i.logger.WithError(err).Error("failed to decode response")
 		return resource.CreateApplicationCredentialResponse{}, err
@@ -280,6 +383,15 @@ func (i *identityService) AuthenticateWithApplicationCredential(ctx context.Cont
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, identityLogBodyMax))
+		i.logger.WithFields(logrus.Fields{
+			"statusCode": resp.StatusCode,
+			"body":       redactIdentityResponseBody(body),
+		}).Error("failed to authenticate with application credential")
+		switch resp.StatusCode {
+		case http.StatusUnauthorized, http.StatusNotFound:
+			return "", fmt.Errorf("%w: failed to authenticate with application credential, status code: %v, error msg: %v", ErrApplicationCredentialRejected, resp.StatusCode, resp.Status)
+		}
 		return "", fmt.Errorf("failed to authenticate with application credential, status code: %v, error msg: %v", resp.StatusCode, resp.Status)
 	}
 

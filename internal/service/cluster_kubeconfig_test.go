@@ -20,6 +20,7 @@ func TestKubeconfigWrites_ValidationAndPersistence(t *testing.T) {
 		for _, scenario := range []string{"success", "lookup error", "missing cluster", "missing project", "auth error", "invalid base64", "write error"} {
 			t.Run(operation+"/"+scenario, func(t *testing.T) {
 				svc, m := newClusterServiceForTest(t)
+				testutil.SetConfig(t, map[string]any{"VKE_ENCRYPTION_KEY": flowEncKey})
 				boom := errors.New("dependency unavailable")
 				cluster := readTestCluster()
 				var lookupErr error
@@ -49,15 +50,29 @@ func TestKubeconfigWrites_ValidationAndPersistence(t *testing.T) {
 					if scenario == "write error" {
 						writeErr = boom
 					}
+					// Without a kubeconfig public key on the cluster, the kubeconfig is sealed with VKE's own
+					// secret, bound to the cluster.
+					assertStored := func(stored string) {
+						assert.NotContains(t, stored, body, "kubeconfig must not be stored in plain text")
+						opened, err := openKubeconfig("cid-1", stored)
+						require.NoError(t, err)
+						assert.Equal(t, body, opened)
+						_, err = openKubeconfig("cid-2", stored)
+						assert.Error(t, err, "a kubeconfig copied to another cluster must not open")
+					}
 					if operation == "create" {
 						m.kubeconfig.EXPECT().CreateKubeconfig(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, saved *model.Kubeconfigs) error {
 							assert.Equal(t, "cid-1", saved.ClusterUUID)
-							assert.Equal(t, body, saved.KubeConfig)
 							assert.False(t, saved.CreateDate.IsZero())
+							assertStored(saved.KubeConfig)
 							return writeErr
 						})
 					} else {
-						m.kubeconfig.EXPECT().UpdateKubeconfig(gomock.Any(), "cid-1", body).Return(writeErr)
+						m.kubeconfig.EXPECT().UpdateKubeconfig(gomock.Any(), "cid-1", gomock.Any()).DoAndReturn(
+							func(_ context.Context, _ string, stored string) error {
+								assertStored(stored)
+								return writeErr
+							})
 					}
 				}
 				var logged <-chan struct{}

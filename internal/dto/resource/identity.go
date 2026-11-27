@@ -19,7 +19,7 @@ type Credential struct {
 }
 
 type GetTokenDetailsResponse struct {
-	Token Token
+	Token Token `json:"token"`
 }
 
 // Token is the part of Keystone's token validation answer VKE authorizes on. Project is empty for

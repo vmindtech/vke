@@ -50,6 +50,8 @@ func TestRunCreateCluster_ResumesThroughCompletion(t *testing.T) {
 		}
 		return nil
 	}).Times(7)
+	// the cluster is built: the stored credential secret of this older-build cluster is dropped
+	m.clusters.EXPECT().ClearApplicationCredentialSecret(gomock.Any(), "cid-1").Return(nil)
 	require.NoError(t, svc.RunCreateCluster(context.Background(), "cid-1"))
 	assert.Equal(t, []string{constants.CreateStateDNS, constants.CreateStatePorts, constants.CreateStateComputes, constants.CreateStateKubeconfig, constants.CreateStateCompleted}, advanced)
 	assert.Equal(t, ActiveClusterStatus, stored.ClusterStatus)
@@ -150,7 +152,8 @@ func TestRunDestroyCluster_CompletedClusterSweepsOrphanLBs(t *testing.T) {
 			cluster := destroyCluster(t, constants.DeleteStateCompleted)
 			m.clusters.EXPECT().GetClusterByUUID(gomock.Any(), "cid-1").Return(cluster, nil)
 			if scenario == "missing caller token" {
-				// no CheckAuthToken / application credential / OpenStack expectation: nothing may run
+				// no payload token and no staged delete credential: nothing may run
+				expectNoStagedCredential(m, SecretPurposeDelete)
 				require.ErrorIs(t, svc.RunDestroyCluster(context.Background(), "", "cid-1"), ErrDestroyClusterPermanent)
 				return
 			}
@@ -174,6 +177,7 @@ func TestRunDestroyCluster_CompletedClusterSweepsOrphanLBs(t *testing.T) {
 					m.lb.EXPECT().ListLoadBalancerIDsByName(gomock.Any(), "tok", name).Return(nil, nil).Times(2)
 				}
 				expectSingleLBDeletion(m, "orphan-1")
+				expectDestroyScrub(m, true)
 			}
 			err := svc.RunDestroyCluster(context.Background(), jobToken, "cid-1")
 			if scenario == "cleanup fails" {

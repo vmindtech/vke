@@ -27,6 +27,7 @@ const (
 	FailedToDeleteClusterMsg     = "failed to delete cluster."
 	FailedToGetKubeconfigMsg     = "failed to get kubeconfig."
 	FailedToDecodeKubeconfigMsg  = "failed to decode kubeconfig."
+	FailedToUpdateKubeconfigMsg  = "failed to update kubeconfig."
 	FailedToAddNodeMsg           = "failed to add node."
 	FailedToGetInstancesMsg      = "failed to get instances."
 	FailedToGetNodeGroupsMsg     = "failed to get node groups."
@@ -35,8 +36,8 @@ const (
 	FailedToCreateNodeGroupMsg   = "failed to create node group."
 	FailedToUpdateNodeGroupMsg   = "failed to update node group."
 	FailedToDeleteNodeMsg        = "failed to delete node."
-	FailedToUpdateKubeconfigMsg  = "failed to update kubeconfig."
 	FailedToGetClusterErrorsMsg  = "failed to get cluster errors."
+	FailedToBootstrapNodeMsg     = "failed to bootstrap node."
 )
 
 type ErrorBag struct {

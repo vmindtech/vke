@@ -3,6 +3,7 @@ package service
 import (
 	"encoding/base64"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -85,7 +86,7 @@ func TestGenerateUserDataFromTemplate(t *testing.T) {
 		"true", "server", "rke2-token-123", "10.0.0.5", "v1.28.3",
 		"demo-cluster", "cluster-uuid-1", "project-uuid-1", "https://vke.example.com",
 		"auth-token-x", "v1.0.0", "node-label", "taint-a", "https://auth.example.com",
-		"v1.28.0", "v0.2.0", "app-cred-id", "app-cred-key", "v0.3.0", "public-net-id",
+		"v1.28.0", "v0.2.0", "app-cred-id", "app-cred-key", "v0.3.0", "public-net-id", "",
 	)
 	require.NoError(t, err)
 	for _, want := range []string{
@@ -94,6 +95,26 @@ func TestGenerateUserDataFromTemplate(t *testing.T) {
 	} {
 		assert.Contains(t, got, want)
 	}
+	// An agent release that predates bootstrap tokens rejects flags it does not know.
+	assert.NotContains(t, got, "--bootstrapToken")
+}
+
+func TestGenerateUserDataFromTemplate_BootstrapToken(t *testing.T) {
+	testutil.ChdirRepoRoot(t)
+
+	got, err := GenerateUserDataFromTemplate(
+		"false", "agent", "", "10.0.0.5", "v1.28.3",
+		"demo-cluster", "cluster-uuid-1", "", "https://vke.example.com",
+		"", "v1.0.0", "node-label", "", "", "", "", "", "", "", "public-net-id", "one-time-token",
+	)
+	require.NoError(t, err)
+	args := strings.Fields(got)
+	assert.Contains(t, args, "--bootstrapToken=one-time-token")
+	assert.Contains(t, args, "--rke2Token=")
+	assert.Contains(t, args, "--rke2AgentVKEAPIAuthToken=")
+	assert.Contains(t, args, "--applicationCredentialKey=")
+	assert.Contains(t, args, "--rke2ClusterUUID=cluster-uuid-1")
+	assert.Contains(t, args, "--rke2AgentVKEAPIEndpoint=https://vke.example.com")
 }
 
 func TestGenerateUserDataFromTemplate_MissingTemplate(t *testing.T) {
@@ -104,7 +125,7 @@ func TestGenerateUserDataFromTemplate_MissingTemplate(t *testing.T) {
 
 	_, err = GenerateUserDataFromTemplate(
 		"true", "server", "t", "a", "v", "c", "u", "p", "e",
-		"t", "v", "l", "t", "u", "v", "v", "i", "k", "v", "n",
+		"t", "v", "l", "t", "u", "v", "v", "i", "k", "v", "n", "",
 	)
 	require.Error(t, err)
 }

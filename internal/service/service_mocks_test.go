@@ -12,6 +12,7 @@ package service
 import (
 	context "context"
 	reflect "reflect"
+	time "time"
 
 	request "github.com/vmindtech/vke/internal/dto/request"
 	resource "github.com/vmindtech/vke/internal/dto/resource"
@@ -1015,6 +1016,21 @@ func (m *MockIIdentityService) CreateApplicationCredential(ctx context.Context, 
 func (mr *MockIIdentityServiceMockRecorder) CreateApplicationCredential(ctx, clusterUUID, authToken any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateApplicationCredential", reflect.TypeOf((*MockIIdentityService)(nil).CreateApplicationCredential), ctx, clusterUUID, authToken)
+}
+
+// CreateExpiringApplicationCredential mocks base method.
+func (m *MockIIdentityService) CreateExpiringApplicationCredential(ctx context.Context, authToken, name, description string, expiresAt time.Time) (resource.CreateApplicationCredentialResponse, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CreateExpiringApplicationCredential", ctx, authToken, name, description, expiresAt)
+	ret0, _ := ret[0].(resource.CreateApplicationCredentialResponse)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// CreateExpiringApplicationCredential indicates an expected call of CreateExpiringApplicationCredential.
+func (mr *MockIIdentityServiceMockRecorder) CreateExpiringApplicationCredential(ctx, authToken, name, description, expiresAt any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateExpiringApplicationCredential", reflect.TypeOf((*MockIIdentityService)(nil).CreateExpiringApplicationCredential), ctx, authToken, name, description, expiresAt)
 }
 
 // DeleteApplicationCredential mocks base method.

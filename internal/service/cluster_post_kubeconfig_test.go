@@ -17,6 +17,7 @@ import (
 	"github.com/vmindtech/vke/internal/model"
 	"github.com/vmindtech/vke/internal/testutil"
 	"github.com/vmindtech/vke/pkg/constants"
+	"github.com/vmindtech/vke/pkg/utils"
 )
 
 // Mutable resource rows let a second invocation observe the first one's writes.
@@ -106,9 +107,16 @@ func TestPostKubeconfigComputes_CreateResumeAndAdopt(t *testing.T) {
 				require.NoError(t, err)
 				args := strings.Fields(string(data))
 				assert.Contains(t, args, "--initialize=false")
-				for _, value := range []string{"reg-token", "hash.vke.example.com", "ac-1", "app-secret", "v1.28.3"} {
+				for _, value := range []string{"reg-token", "hash.vke.example.com", "v1.28.3"} {
 					assert.Contains(t, string(data), value)
 				}
+				// A joining node never uses the in-cluster credential or a Keystone token, so neither
+				// is written to its user data.
+				for _, value := range []string{"ac-1", "app-secret"} {
+					assert.NotContains(t, string(data), value)
+				}
+				assert.Contains(t, args, "--rke2AgentVKEAPIAuthToken=", "the flag is present with an empty value")
+				assert.Contains(t, args, "--applicationCredentialKey=")
 				var index int
 				if _, err := fmt.Sscanf(got.Server.Name, "demo-master-%d", &index); err == nil {
 					assert.Contains(t, args, "--rke2AgentType=server")
@@ -183,11 +191,13 @@ func TestPostKubeconfigComputes_FailuresStopFinalization(t *testing.T) {
 				rows["server_group_worker"] = nil
 				want = "server groups not ready"
 			case "encryption key":
+				// the join token is the only sealed value this step opens
+				cluster.ClusterRegisterToken = utils.SealedPrefix + "c2VhbGVk"
 				testutil.SetConfig(t, map[string]any{"VKE_ENCRYPTION_KEY": ""})
 				want = "VKE_ENCRYPTION_KEY"
 			case "decrypt":
-				cluster.ApplicationCredentialSecretEnc = "bad"
-				want = ""
+				cluster.ClusterRegisterToken = utils.SealedPrefix + "bad"
+				want = "open cluster register token"
 			case "security groups":
 				rows["security_group_worker"] = nil
 				want = "security groups not ready"

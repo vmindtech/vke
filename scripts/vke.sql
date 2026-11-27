@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS `clusters` (
   `application_credential_secret_enc` text,
   `create_request` json DEFAULT NULL,
   `cluster_subdomain_hash` varchar(36) DEFAULT NULL,
+  `kubeconfig_public_key` text,
   `create_state` enum('INITIAL','LOADBALANCER','FLOATING_IP','SECURITY_GROUPS','SERVER_GROUPS','PORTS','COMPUTES','DNS','KUBECONFIG','COMPLETED') DEFAULT 'INITIAL',
   PRIMARY KEY (`id`),
   UNIQUE KEY `cluster_uuid` (`cluster_uuid`)
@@ -54,6 +55,30 @@ CREATE TABLE IF NOT EXISTS `clusters` (
 /*!40101 SET character_set_client = @saved_cs_client */;
 /*!40101 SET @saved_cs_client     = @@character_set_client */;
 /*!50503 SET character_set_client = utf8mb4 */;
+CREATE TABLE IF NOT EXISTS `cluster_secrets` (
+  `id` bigint NOT NULL AUTO_INCREMENT,
+  `cluster_uuid` varchar(36) NOT NULL,
+  `purpose` varchar(32) NOT NULL,
+  `credential_id` varchar(64) DEFAULT NULL,
+  `secret_enc` text NOT NULL,
+  `expires_at` datetime NOT NULL,
+  `created_at` datetime NOT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uniq_cluster_secrets_cluster_purpose` (`cluster_uuid`,`purpose`),
+  KEY `idx_cluster_secrets_expires_at` (`expires_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='Short-lived sealed credentials for in-flight cluster create/delete jobs';
+CREATE TABLE IF NOT EXISTS `node_bootstrap_tokens` (
+  `id` bigint NOT NULL AUTO_INCREMENT,
+  `cluster_uuid` varchar(36) NOT NULL,
+  `token_hash` char(64) NOT NULL,
+  `role` varchar(16) NOT NULL,
+  `expires_at` datetime NOT NULL,
+  `created_at` datetime NOT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uniq_node_bootstrap_tokens_token_hash` (`token_hash`),
+  KEY `idx_node_bootstrap_tokens_cluster_uuid` (`cluster_uuid`),
+  KEY `idx_node_bootstrap_tokens_expires_at` (`expires_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='Hashes of single-use tokens new nodes trade for their join secrets';
 CREATE TABLE IF NOT EXISTS `errors` (
   `id` bigint NOT NULL AUTO_INCREMENT,
   `cluster_uuid` varchar(36) DEFAULT NULL,

@@ -10,7 +10,8 @@ type CreateClusterJobPayload struct {
 }
 
 type DeleteClusterJobPayload struct {
-	// AuthToken is kept only for jobs enqueued by older builds; new jobs carry AuthTokenEnc (AES-GCM, VKE_ENCRYPTION_KEY).
+	// AuthToken and AuthTokenEnc exist only in jobs enqueued by older builds. New jobs carry no token:
+	// the worker uses the delete credential staged in cluster_secrets when the delete was requested.
 	AuthToken    string `json:"auth_token,omitempty"`
 	AuthTokenEnc string `json:"auth_token_enc,omitempty"`
 	ClusterID    string `json:"cluster_id"`

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gofiber/fiber/v2"
 	"github.com/stretchr/testify/assert"
@@ -35,6 +36,13 @@ var publicRoutes = map[string]bool{
 	"/api/v1/cluster-info": true, // static placeholder, no cluster data
 }
 
+// nodeTokenRoutes identify the caller by something other than a Keystone token: a starting node presents the
+// single-use bootstrap token VKE issued for it (X-Bootstrap-Token). A Keystone token is not a credential
+// there at all, so these routes answer 401 to one whoever it belongs to.
+var nodeTokenRoutes = map[string]bool{
+	"/api/v1/cluster/:cluster_id/bootstrap": true,
+}
+
 // identityStub answers every token check with err and fails the test if a rejected caller gets VKE to
 // create, delete or use an application credential.
 type identityStub struct {
@@ -50,6 +58,11 @@ func (i *identityStub) CheckAuthToken(context.Context, string, string) error {
 
 func (i *identityStub) CreateApplicationCredential(context.Context, string, string) (resource.CreateApplicationCredentialResponse, error) {
 	i.t.Error("application credential created for a rejected token")
+	return resource.CreateApplicationCredentialResponse{}, i.err
+}
+
+func (i *identityStub) CreateExpiringApplicationCredential(context.Context, string, string, string, time.Time) (resource.CreateApplicationCredentialResponse, error) {
+	i.t.Error("expiring application credential created for a rejected token")
 	return resource.CreateApplicationCredentialResponse{}, i.err
 }
 
@@ -89,6 +102,7 @@ type repositoryStub struct {
 	resources  repository.IResourcesRepository
 	errs       repository.IErrorRepository
 	jobs       repository.IJobsRepository
+	secrets    repository.ISecretsRepository
 }
 
 func (r *repositoryStub) Cluster() repository.IClusterRepository       { return r.cluster }
@@ -98,6 +112,7 @@ func (r *repositoryStub) NodeGroups() repository.INodeGroupsRepository { return 
 func (r *repositoryStub) Resources() repository.IResourcesRepository   { return r.resources }
 func (r *repositoryStub) Error() repository.IErrorRepository           { return r.errs }
 func (r *repositoryStub) Jobs() repository.IJobsRepository             { return r.jobs }
+func (r *repositoryStub) Secrets() repository.ISecretsRepository       { return r.secrets }
 func (r *repositoryStub) StartDBTransaction(context.Context) (*gorm.DB, error) {
 	return nil, fmt.Errorf("transaction started for a rejected token")
 }
@@ -108,7 +123,7 @@ func (r *repositoryStub) CommitDBTransaction(*gorm.DB) error {
 // newRejectingApp wires the real handlers and services the way di.go does. The only thing a request may do
 // before its token is checked is look the cluster up; every other repository method, every OpenStack and
 // Cloudflare call has no expectation, so reaching one fails the test.
-func newRejectingApp(t *testing.T, identity *identityStub) *fiber.App {
+func newRejectingApp(t *testing.T, identity *identityStub) (*fiber.App, *repomocks.MockISecretsRepository) {
 	t.Helper()
 	ctrl := gomock.NewController(t)
 
@@ -129,6 +144,7 @@ func newRejectingApp(t *testing.T, identity *identityStub) *fiber.App {
 		ClusterSubnets: datatypes.JSON(`["subnet-1"]`), ApplicationCredentialID: "ac-1",
 	}, nil).AnyTimes()
 
+	secrets := repomocks.NewMockISecretsRepository(ctrl)
 	repo := &repositoryStub{
 		cluster:    clusters,
 		audit:      repomocks.NewMockIAuditLogRepository(ctrl),
@@ -137,6 +153,7 @@ func newRejectingApp(t *testing.T, identity *identityStub) *fiber.App {
 		resources:  repomocks.NewMockIResourcesRepository(ctrl),
 		errs:       &errorSink{},
 		jobs:       repomocks.NewMockIJobsRepository(ctrl),
+		secrets:    secrets,
 	}
 
 	logger := testutil.NopLogger()
@@ -149,7 +166,7 @@ func newRejectingApp(t *testing.T, identity *identityStub) *fiber.App {
 
 	app := fiber.New()
 	route.NewRoute(handler.NewAppHandler(appService)).SetupRoutes(&route.AppContext{App: app})
-	return app
+	return app, secrets
 }
 
 // requestBody satisfies every body parser and validation that runs before a handler asks for the token.
@@ -196,7 +213,7 @@ func TestRoutes_RejectedTokenIsRefusedOnEveryRoute(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			identity := &identityStub{t: t, err: tc.identityErr}
-			app := newRejectingApp(t, identity)
+			app, _ := newRejectingApp(t, identity)
 
 			protected := 0
 			for _, r := range app.GetRoutes(true) {
@@ -210,6 +227,11 @@ func TestRoutes_RejectedTokenIsRefusedOnEveryRoute(t *testing.T) {
 				require.NoError(t, err, "%s %s", r.Method, r.Path)
 				_ = resp.Body.Close()
 
+				if nodeTokenRoutes[r.Path] {
+					assert.Equal(t, http.StatusUnauthorized, resp.StatusCode, "%s %s", r.Method, r.Path)
+					assert.Equal(t, before, identity.checks.Load(), "%s %s treated a Keystone token as a credential", r.Method, r.Path)
+					continue
+				}
 				assert.Equal(t, tc.wantStatus, resp.StatusCode, "%s %s", r.Method, r.Path)
 				if tc.token != "" {
 					assert.Greater(t, identity.checks.Load(), before, "%s %s answered without checking the token", r.Method, r.Path)
@@ -224,11 +246,14 @@ func TestRoutes_RejectedTokenIsRefusedOnEveryRoute(t *testing.T) {
 // The two public routes stay public, and the list above names nothing that is not registered.
 func TestRoutes_PublicRoutesAnswerWithoutToken(t *testing.T) {
 	testutil.SetConfig(t, map[string]any{"APP_NAME": "vke"})
-	app := newRejectingApp(t, &identityStub{t: t, err: rejected(service.ErrAuthTokenNotAccepted)})
+	app, _ := newRejectingApp(t, &identityStub{t: t, err: rejected(service.ErrAuthTokenNotAccepted)})
 
 	registered := map[string]bool{}
 	for _, r := range app.GetRoutes(true) {
 		registered[r.Path] = true
+	}
+	for path := range nodeTokenRoutes {
+		require.True(t, registered[path], "node token route %s is not registered", path)
 	}
 	for path := range publicRoutes {
 		require.True(t, registered[path], "public route %s is not registered", path)
@@ -236,5 +261,33 @@ func TestRoutes_PublicRoutesAnswerWithoutToken(t *testing.T) {
 		require.NoError(t, err)
 		_ = resp.Body.Close()
 		assert.Equal(t, http.StatusOK, resp.StatusCode, path)
+	}
+}
+
+// The bootstrap route hands a starting node the cluster's join token (and the first master its cloud
+// credential), so its single-use token is the whole gate: a token VKE did not issue is refused, nothing is
+// consumed or handed out, and a Keystone token sent along with it does not help.
+func TestRoutes_NodeBootstrapRefusesTokensItDidNotIssue(t *testing.T) {
+	for name, bootstrapToken := range map[string]string{
+		"malformed":   "not-a-bootstrap-token",
+		"well-formed": strings.Repeat("ab", 32),
+	} {
+		t.Run(name, func(t *testing.T) {
+			identity := &identityStub{t: t, err: nil} // even a Keystone token that would be accepted elsewhere
+			app, secrets := newRejectingApp(t, identity)
+			// The lookup is the only thing allowed to happen; ConsumeBootstrapToken has no expectation.
+			secrets.EXPECT().GetBootstrapToken(gomock.Any(), "cid-1", gomock.Any()).Return(nil, gorm.ErrRecordNotFound).AnyTimes()
+
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/cluster/cid-1/bootstrap", nil)
+			req.Header.Set("X-Bootstrap-Token", bootstrapToken)
+			req.Header.Set("X-Auth-Token", "member-token")
+			resp, err := app.Test(req)
+			require.NoError(t, err)
+			_ = resp.Body.Close()
+
+			assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+			assert.Equal(t, "no-store", resp.Header.Get("Cache-Control"))
+			assert.Zero(t, identity.checks.Load(), "a Keystone token must play no part in node bootstrap")
+		})
 	}
 }

@@ -366,16 +366,29 @@ func (nodg *nodeGroupsService) AddNode(ctx context.Context, authToken string, cl
 		}
 	}
 
+	registerToken, err := openClusterToken(cluster.ClusterUUID, sealPurposeRegisterToken, cluster.ClusterRegisterToken)
+	if err != nil {
+		nodg.logger.WithError(err).WithField("clusterUUID", cluster.ClusterUUID).Error("failed to open cluster register token")
+		return resource.AddNodeResponse{}, err
+	}
+
+	// A worker needs the join token only. The caller's own token must not end up in the node's user data.
+	nodeSecrets, err := nodeUserDataSecretsFor(ctx, nodg.repository, cluster.ClusterUUID, nodeBootstrapRoleJoin, nodeUserDataSecrets{RKE2Token: registerToken})
+	if err != nil {
+		nodg.logger.WithError(err).WithField("clusterUUID", cluster.ClusterUUID).Error("failed to prepare node user data secrets")
+		return resource.AddNodeResponse{}, err
+	}
+
 	rke2InitScript, err := GenerateUserDataFromTemplate("false",
 		WorkerServerType,
-		cluster.ClusterRegisterToken,
+		nodeSecrets.RKE2Token,
 		cluster.ClusterEndpoint,
 		cluster.ClusterVersion,
 		cluster.ClusterName,
 		cluster.ClusterUUID,
 		"",
 		config.GlobalConfig.GetWebConfig().Endpoint,
-		token,
+		nodeSecrets.AuthToken,
 		config.GlobalConfig.GetVkeAgentConfig().VkeAgentVersion,
 		strings.Join(nodeGroupLabelsArr, ","),
 		strings.Join(nodeGroupTaintsArr, ","),
@@ -386,6 +399,7 @@ func (nodg *nodeGroupsService) AddNode(ctx context.Context, authToken string, cl
 		"",
 		"",
 		config.GlobalConfig.GetPublicNetworkIDConfig().PublicNetworkID,
+		nodeSecrets.BootstrapToken,
 	)
 	if err != nil {
 		nodg.logger.WithError(err).Error("failed to generate user data from template")
@@ -756,33 +770,41 @@ func (nodg *nodeGroupsService) CreateNodeGroup(ctx context.Context, authToken, c
 		return resource.CreateNodeGroupResponse{}, err
 	}
 
-	rke2WorkerInitScript, err := GenerateUserDataFromTemplate("false",
-		WorkerServerType,
-		cluster.ClusterRegisterToken,
-		cluster.ClusterEndpoint,
-		cluster.ClusterVersion,
-		cluster.ClusterName,
-		clusterID,
-		"",
-		config.GlobalConfig.GetWebConfig().Endpoint,
-		token,
-		config.GlobalConfig.GetVkeAgentConfig().VkeAgentVersion,
-		strings.Join(req.NodeGroupLabels, ","),
-		strings.Join(req.NodeGroupTaints, ","),
-		"",
-		"",
-		"",
-		"",
-		"",
-		"",
-		config.GlobalConfig.GetPublicNetworkIDConfig().PublicNetworkID,
-	)
+	registerToken, err := openClusterToken(cluster.ClusterUUID, sealPurposeRegisterToken, cluster.ClusterRegisterToken)
 	if err != nil {
-		nodg.logger.WithFields(logrus.Fields{
-			"clusterName":   cluster.ClusterName,
-			"nodeGroupName": req.NodeGroupName,
-		}).WithError(err).Error("failed to generate user data from template")
+		nodg.logger.WithError(err).WithField("clusterUUID", cluster.ClusterUUID).Error("failed to open cluster register token")
 		return resource.CreateNodeGroupResponse{}, err
+	}
+
+	// Rendered once per node: with bootstrap tokens each node gets its own single-use token. A worker
+	// needs the join token only; the caller's own token must not end up in the node's user data.
+	renderWorkerUserData := func() (string, error) {
+		nodeSecrets, err := nodeUserDataSecretsFor(ctx, nodg.repository, cluster.ClusterUUID, nodeBootstrapRoleJoin, nodeUserDataSecrets{RKE2Token: registerToken})
+		if err != nil {
+			return "", err
+		}
+		return GenerateUserDataFromTemplate("false",
+			WorkerServerType,
+			nodeSecrets.RKE2Token,
+			cluster.ClusterEndpoint,
+			cluster.ClusterVersion,
+			cluster.ClusterName,
+			clusterID,
+			"",
+			config.GlobalConfig.GetWebConfig().Endpoint,
+			nodeSecrets.AuthToken,
+			config.GlobalConfig.GetVkeAgentConfig().VkeAgentVersion,
+			strings.Join(req.NodeGroupLabels, ","),
+			strings.Join(req.NodeGroupTaints, ","),
+			"",
+			"",
+			"",
+			"",
+			"",
+			"",
+			config.GlobalConfig.GetPublicNetworkIDConfig().PublicNetworkID,
+			nodeSecrets.BootstrapToken,
+		)
 	}
 
 	//Get Cluster Shared Security Group
@@ -816,7 +838,6 @@ func (nodg *nodeGroupsService) CreateNodeGroup(ctx context.Context, authToken, c
 					VolumeSize:          req.NodeDiskSize,
 				},
 			},
-			UserData: Base64Encoder(rke2WorkerInitScript),
 		},
 		SchedulerHints: request.SchedulerHints{
 			Group: serverGroupResp.ServerGroup.ID,
@@ -876,6 +897,16 @@ func (nodg *nodeGroupsService) CreateNodeGroup(ctx context.Context, authToken, c
 			{Port: portResp.Port.ID},
 		}
 		WorkerRequest.Server.Name = fmt.Sprintf("%s-%s-%s", cluster.ClusterName, req.NodeGroupName, uuid.New().String()[:8])
+
+		workerUserData, err := renderWorkerUserData()
+		if err != nil {
+			nodg.logger.WithFields(logrus.Fields{
+				"clusterName":   cluster.ClusterName,
+				"nodeGroupName": req.NodeGroupName,
+			}).WithError(err).Error("failed to generate user data from template")
+			return resource.CreateNodeGroupResponse{}, err
+		}
+		WorkerRequest.Server.UserData = Base64Encoder(workerUserData)
 
 		_, err = nodg.computeService.CreateCompute(ctx, token, *WorkerRequest)
 		if err != nil {

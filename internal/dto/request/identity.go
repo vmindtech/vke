@@ -8,6 +8,8 @@ type ApplicationCredential struct {
 	Secret      string              `json:"secret"`
 	Description string              `json:"description"`
 	Roles       []map[string]string `json:"roles"`
+	// ExpiresAt (ISO 8601, UTC) makes Keystone reject the credential after that instant; empty = never.
+	ExpiresAt string `json:"expires_at,omitempty"`
 }
 
 type AuthenticateWithApplicationCredentialRequest struct {
@@ -19,7 +21,7 @@ type AuthWrapper struct {
 }
 
 type Identity struct {
-	Methods               []string              `json:"methods"`
+	Methods               []string                 `json:"methods"`
 	ApplicationCredential ApplicationCredentialRef `json:"application_credential"`
 }
 
