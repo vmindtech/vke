@@ -48,7 +48,7 @@ func (j *JobsRepository) CreateJob(ctx context.Context, job *model.Job) error {
 func (j *JobsRepository) GetJobByIdempotencyKey(ctx context.Context, key string) (*model.Job, error) {
 	var job model.Job
 	err := j.mysqlInstance.Database().WithContext(ctx).
-		Where(&model.Job{IdempotencyKey: key}).
+		Where("idempotency_key = ?", key).
 		First(&job).
 		Error
 	if err != nil {
@@ -60,7 +60,7 @@ func (j *JobsRepository) GetJobByIdempotencyKey(ctx context.Context, key string)
 func (j *JobsRepository) GetJobByUUID(ctx context.Context, jobUUID string) (*model.Job, error) {
 	var job model.Job
 	err := j.mysqlInstance.Database().WithContext(ctx).
-		Where(&model.Job{JobUUID: jobUUID}).
+		Where("job_uuid = ?", jobUUID).
 		First(&job).
 		Error
 	if err != nil {

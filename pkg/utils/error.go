@@ -5,6 +5,7 @@ const (
 	ValidationErrCode   = "509"
 	UnexpectedErrCode   = "500"
 	UnauthorizedErrCode = "401"
+	ForbiddenErrCode    = "403"
 	BodyParserErrCode   = "400"
 	ConflictErrCode     = "409"
 
@@ -12,6 +13,7 @@ const (
 	UnexpectedMsg         = "An unexpected error has occurred."
 	ValidationMsg         = "The given data was invalid."
 	UnauthorizedMsg       = "Authentication failed."
+	ForbiddenMsg          = "The token is not authorized for this project."
 	BodyParserMsg         = "The given values could not be parsed."
 	ClusterNameConflictMsg = "A cluster with this name already exists in the project."
 
@@ -30,6 +32,11 @@ const (
 	FailedToGetNodeGroupsMsg     = "failed to get node groups."
 	FailedToGetClusterFlavorMsg  = "failed to get cluster flavor."
 	FailedToDeleteNodeGroupMsg   = "failed to delete node group."
+	FailedToCreateNodeGroupMsg   = "failed to create node group."
+	FailedToUpdateNodeGroupMsg   = "failed to update node group."
+	FailedToDeleteNodeMsg        = "failed to delete node."
+	FailedToUpdateKubeconfigMsg  = "failed to update kubeconfig."
+	FailedToGetClusterErrorsMsg  = "failed to get cluster errors."
 )
 
 type ErrorBag struct {

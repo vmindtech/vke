@@ -38,7 +38,23 @@ func getAuthTokenFromHeaders(c *fiber.Ctx) string {
 	return ""
 }
 
-var errIdempotencyKeyInUse = errors.New("idempotency key is already used by another kind of job")
+var errIdempotencyKeyInUse = errors.New("idempotency key is already used by another job")
+
+// failure writes the answer for a failed service call. A rejected token always decides the status, whatever
+// the handler would otherwise answer: 401 when Keystone does not accept the token, 403 when it is valid but
+// its user is not a member of the resource's project. Clients read 2xx as "done" and 404 as "the resource is
+// gone", so neither may ever be the answer to an unauthorized call.
+func failure(c *fiber.Ctx, err error, status int, msg, clusterUUID, nodeGroupUUID, projectUUID string) error {
+	switch {
+	case errors.Is(err, service.ErrAuthTokenNotAccepted):
+		return c.Status(fiber.StatusUnauthorized).JSON(response.NewErrorResponseWithDetails(
+			utils.ErrorBag{Code: utils.UnauthorizedErrCode, Cause: err}, utils.UnauthorizedMsg, clusterUUID, nodeGroupUUID, projectUUID))
+	case errors.Is(err, service.ErrAuthTokenRejected):
+		return c.Status(fiber.StatusForbidden).JSON(response.NewErrorResponseWithDetails(
+			utils.ErrorBag{Code: utils.ForbiddenErrCode, Cause: err}, utils.ForbiddenMsg, clusterUUID, nodeGroupUUID, projectUUID))
+	}
+	return c.Status(status).JSON(response.NewErrorResponseWithDetails(err, msg, clusterUUID, nodeGroupUUID, projectUUID))
+}
 
 type IAppHandler interface {
 	App(c *fiber.Ctx) error
@@ -109,6 +125,12 @@ func (a *appHandler) CreateCluster(c *fiber.Ctx) error {
 			response.NewErrorResponseWithDetails(fiber.ErrUnauthorized, utils.UnauthorizedMsg, "", "", req.ProjectID))
 	}
 
+	// Authorize before the first job or cluster row is read or written: the idempotency lookup below can retire
+	// a job's key, and the name check answers whether a cluster name exists in the project.
+	if err := a.appService.Cluster().AuthorizeProject(ctx, authToken, req.ProjectID); err != nil {
+		return failure(c, err, fiber.StatusUnprocessableEntity, utils.FailedToCreateClusterMsg, "", "", req.ProjectID)
+	}
+
 	// Idempotency: client may send Idempotency-Key header for safe retries. Default is unique per request (cluster UUID–centric),
 	// not cluster name — same name after delete must not reuse the old jobs row / RabbitMQ job id.
 	idemKey := strings.TrimSpace(c.Get("Idempotency-Key"))
@@ -118,8 +140,9 @@ func (a *appHandler) CreateCluster(c *fiber.Ctx) error {
 
 	// If this key still maps to a create job whose cluster is gone or terminal, free the unique idempotency_key for a new create.
 	if keyJob, keyJobErr := a.appService.Repository().Jobs().GetJobByIdempotencyKey(ctx, idemKey); keyJobErr == nil && keyJob != nil {
-		// A create request must never retire or reuse another job type (e.g. a running delete) through a client-supplied key.
-		if keyJob.JobType != constants.CreateClusterJobType {
+		// A create request must never retire or reuse a job it does not own through a client-supplied key:
+		// neither another job type (e.g. a running delete) nor another project's create.
+		if !ownCreateJob(keyJob, req.ProjectID) {
 			return c.Status(fiber.StatusUnprocessableEntity).JSON(
 				response.NewErrorResponseWithDetails(errIdempotencyKeyInUse, utils.FailedToCreateClusterMsg, "", "", req.ProjectID))
 		}
@@ -148,8 +171,7 @@ func (a *appHandler) CreateCluster(c *fiber.Ctx) error {
 			return c.Status(fiber.StatusConflict).JSON(
 				response.NewErrorResponseWithDetails(errBag, utils.ClusterNameConflictMsg, "", "", req.ProjectID))
 		}
-		return c.Status(fiber.StatusUnprocessableEntity).JSON(
-			response.NewErrorResponseWithDetails(err, utils.FailedToCreateClusterMsg, clusterUUID, "", req.ProjectID))
+		return failure(c, err, fiber.StatusUnprocessableEntity, utils.FailedToCreateClusterMsg, clusterUUID, "", req.ProjectID)
 	}
 
 	payload, marshalErr := json.Marshal(&request.CreateClusterJobPayload{Request: req, ClusterUUID: clusterUUID})
@@ -177,7 +199,7 @@ func (a *appHandler) CreateCluster(c *fiber.Ctx) error {
 			return c.Status(fiber.StatusUnprocessableEntity).JSON(
 				response.NewErrorResponseWithDetails(err, utils.FailedToCreateClusterMsg, "", "", req.ProjectID))
 		}
-		if existing.JobType != constants.CreateClusterJobType {
+		if !ownCreateJob(existing, req.ProjectID) {
 			return c.Status(fiber.StatusUnprocessableEntity).JSON(
 				response.NewErrorResponseWithDetails(errIdempotencyKeyInUse, utils.FailedToCreateClusterMsg, "", "", req.ProjectID))
 		}
@@ -200,8 +222,7 @@ func (a *appHandler) CreateCluster(c *fiber.Ctx) error {
 			clusterUUID = existing.ClusterUUID
 			jobUUID = existing.JobUUID
 			if err := a.appService.Cluster().InitCreateCluster(ctx, authToken, &req, clusterUUID); err != nil {
-				return c.Status(fiber.StatusUnprocessableEntity).JSON(
-					response.NewErrorResponseWithDetails(err, utils.FailedToCreateClusterMsg, clusterUUID, "", req.ProjectID))
+				return failure(c, err, fiber.StatusUnprocessableEntity, utils.FailedToCreateClusterMsg, clusterUUID, "", req.ProjectID)
 			}
 		}
 	}
@@ -228,6 +249,12 @@ func (a *appHandler) CreateCluster(c *fiber.Ctx) error {
 	return c.JSON(response.NewSuccessResponse(resp))
 }
 
+// ownCreateJob reports whether job is a create job of the project the caller was authorized for. The
+// idempotency key is unique across all projects, so a key match alone says nothing about ownership.
+func ownCreateJob(job *model.Job, projectID string) bool {
+	return job.JobType == constants.CreateClusterJobType && job.ProjectUUID != "" && job.ProjectUUID == projectID
+}
+
 func (a *appHandler) GetCluster(c *fiber.Ctx) error {
 	clusterID := c.Params("cluster_id")
 	details := c.Query("details")
@@ -243,8 +270,7 @@ func (a *appHandler) GetCluster(c *fiber.Ctx) error {
 	if strings.ToLower(details) == "true" {
 		resp, err := a.appService.Cluster().GetClusterDetails(ctx, authToken, clusterID)
 		if err != nil {
-			return c.Status(fiber.StatusUnprocessableEntity).JSON(
-				response.NewErrorResponseWithDetails(err, utils.FailedToGetClusterDetailsMsg, clusterID, "", ""))
+			return failure(c, err, fiber.StatusUnprocessableEntity, utils.FailedToGetClusterDetailsMsg, clusterID, "", "")
 		}
 
 		return c.JSON(response.NewSuccessResponse(resp))
@@ -252,8 +278,7 @@ func (a *appHandler) GetCluster(c *fiber.Ctx) error {
 
 	resp, err := a.appService.Cluster().GetCluster(ctx, authToken, clusterID)
 	if err != nil {
-		return c.Status(fiber.StatusUnprocessableEntity).JSON(
-			response.NewErrorResponseWithDetails(err, utils.FailedToGetClusterMsg, clusterID, "", ""))
+		return failure(c, err, fiber.StatusUnprocessableEntity, utils.FailedToGetClusterMsg, clusterID, "", "")
 	}
 
 	clusterModel := &model.Cluster{
@@ -282,8 +307,7 @@ func (a *appHandler) GetClustersByProjectId(c *fiber.Ctx) error {
 
 	resp, err := a.appService.Cluster().GetClustersByProjectId(ctx, authToken, projectID)
 	if err != nil {
-		return c.Status(fiber.StatusNotFound).JSON(
-			response.NewErrorResponseWithDetails(err, utils.FailedToGetClusterListMsg, "", "", projectID))
+		return failure(c, err, fiber.StatusNotFound, utils.FailedToGetClusterListMsg, "", "", projectID)
 	}
 
 	return c.JSON(response.NewSuccessResponse(resp))
@@ -303,8 +327,7 @@ func (a *appHandler) DestroyCluster(c *fiber.Ctx) error {
 		if authErr == nil {
 			authErr = fiber.ErrUnauthorized
 		}
-		return c.Status(fiber.StatusUnauthorized).JSON(
-			response.NewErrorResponseWithDetails(authErr, utils.UnauthorizedMsg, clusterID, "", clusterView.ProjectID))
+		return failure(c, authErr, fiber.StatusUnauthorized, utils.UnauthorizedMsg, clusterID, "", clusterView.ProjectID)
 	}
 	projectUUID := clusterView.ProjectID
 	// The DB lookup may be case-insensitive; key, job row and payload must use the stored ID.
@@ -411,8 +434,7 @@ func (a *appHandler) GetKubeConfig(c *fiber.Ctx) error {
 
 	resp, err := a.appService.Cluster().GetKubeConfig(ctx, authToken, clusterID)
 	if err != nil {
-		return c.Status(fiber.StatusUnprocessableEntity).JSON(
-			response.NewErrorResponseWithDetails(err, utils.FailedToGetKubeconfigMsg, clusterID, "", ""))
+		return failure(c, err, fiber.StatusUnprocessableEntity, utils.FailedToGetKubeconfigMsg, clusterID, "", "")
 	}
 
 	decodedKubeConfig, err := base64.StdEncoding.DecodeString(resp.KubeConfig)
@@ -444,8 +466,7 @@ func (a *appHandler) CreateKubeconfig(c *fiber.Ctx) error {
 
 	resp, err := a.appService.Cluster().CreateKubeConfig(ctx, authToken, req)
 	if err != nil {
-		return c.Status(fiber.StatusUnprocessableEntity).JSON(
-			response.NewErrorResponseWithDetails(err, utils.FailedToGetKubeconfigMsg, req.ClusterID, "", ""))
+		return failure(c, err, fiber.StatusUnprocessableEntity, utils.FailedToGetKubeconfigMsg, req.ClusterID, "", "")
 	}
 
 	return c.JSON(response.NewSuccessResponse(resp))
@@ -465,14 +486,14 @@ func (a *appHandler) AddNode(c *fiber.Ctx) error {
 
 	resp, err := a.appService.NodeGroups().AddNode(ctx, authToken, cluster_id, nodegroup_id)
 	if err != nil {
-		return c.Status(fiber.StatusUnprocessableEntity).JSON(
-			response.NewErrorResponseWithDetails(err, utils.FailedToAddNodeMsg, cluster_id, nodegroup_id, ""))
+		return failure(c, err, fiber.StatusUnprocessableEntity, utils.FailedToAddNodeMsg, cluster_id, nodegroup_id, "")
 	}
 
 	return c.JSON(response.NewSuccessResponse(resp))
 }
 
 func (a *appHandler) GetNodes(c *fiber.Ctx) error {
+	clusterID := c.Params("cluster_id")
 	nodeGroupUUID := c.Params("nodegroup_id")
 
 	ctx := context.Background()
@@ -480,13 +501,14 @@ func (a *appHandler) GetNodes(c *fiber.Ctx) error {
 	authToken := c.Get("X-Auth-Token")
 	if authToken == "" {
 		return c.Status(fiber.StatusUnauthorized).JSON(
-			response.NewErrorResponseWithDetails(fiber.ErrUnauthorized, utils.UnauthorizedMsg, "", nodeGroupUUID, ""))
+			response.NewErrorResponseWithDetails(fiber.ErrUnauthorized, utils.UnauthorizedMsg, clusterID, nodeGroupUUID, ""))
 	}
 
-	resp, err := a.appService.Compute().GetInstances(ctx, authToken, nodeGroupUUID)
+	// Through the node group service, so the cluster in the URL is the one that is authorized and the node
+	// group has to belong to it, as on every other node group route.
+	resp, err := a.appService.NodeGroups().GetNodes(ctx, authToken, clusterID, nodeGroupUUID)
 	if err != nil {
-		return c.Status(fiber.StatusUnprocessableEntity).JSON(
-			response.NewErrorResponseWithDetails(err, utils.FailedToGetInstancesMsg, "", nodeGroupUUID, ""))
+		return failure(c, err, fiber.StatusUnprocessableEntity, utils.FailedToGetInstancesMsg, clusterID, nodeGroupUUID, "")
 	}
 
 	return c.JSON(resp)
@@ -506,8 +528,7 @@ func (a *appHandler) GetNodeGroups(c *fiber.Ctx) error {
 
 	resp, err := a.appService.NodeGroups().GetNodeGroups(ctx, authToken, clusterID, nodeGroupID)
 	if err != nil {
-		return c.Status(fiber.StatusUnprocessableEntity).JSON(
-			response.NewErrorResponseWithDetails(err, utils.FailedToGetNodeGroupsMsg, clusterID, nodeGroupID, ""))
+		return failure(c, err, fiber.StatusUnprocessableEntity, utils.FailedToGetNodeGroupsMsg, clusterID, nodeGroupID, "")
 	}
 
 	return c.JSON(resp)
@@ -522,8 +543,7 @@ func (a *appHandler) GetClusterFlavor(c *fiber.Ctx) error {
 	}
 	resp, err := a.appService.Compute().GetClusterFlavor(ctx, authToken, clusterID)
 	if err != nil {
-		return c.Status(fiber.StatusUnprocessableEntity).JSON(
-			response.NewErrorResponseWithDetails(err, utils.FailedToGetClusterFlavorMsg, clusterID, "", ""))
+		return failure(c, err, fiber.StatusUnprocessableEntity, utils.FailedToGetClusterFlavorMsg, clusterID, "", "")
 	}
 	return c.JSON(resp)
 }
@@ -540,7 +560,10 @@ func (a *appHandler) UpdateNodeGroups(c *fiber.Ctx) error {
 		return c.Status(fiber.StatusUnauthorized).JSON(
 			response.NewErrorResponseWithDetails(fiber.ErrUnauthorized, utils.UnauthorizedMsg, clusterID, nodeGroupID, ""))
 	}
-	resp, _ := a.appService.NodeGroups().UpdateNodeGroups(ctx, authToken, clusterID, nodeGroupID, req)
+	resp, err := a.appService.NodeGroups().UpdateNodeGroups(ctx, authToken, clusterID, nodeGroupID, req)
+	if err != nil {
+		return failure(c, err, fiber.StatusUnprocessableEntity, utils.FailedToUpdateNodeGroupMsg, clusterID, nodeGroupID, "")
+	}
 	return c.JSON(resp)
 }
 func (a *appHandler) DeleteNode(c *fiber.Ctx) error {
@@ -553,7 +576,10 @@ func (a *appHandler) DeleteNode(c *fiber.Ctx) error {
 		return c.Status(fiber.StatusUnauthorized).JSON(
 			response.NewErrorResponseWithDetails(fiber.ErrUnauthorized, utils.UnauthorizedMsg, clusterID, nodeGroupID, id))
 	}
-	resp, _ := a.appService.NodeGroups().DeleteNode(ctx, authToken, clusterID, nodeGroupID, id)
+	resp, err := a.appService.NodeGroups().DeleteNode(ctx, authToken, clusterID, nodeGroupID, id)
+	if err != nil {
+		return failure(c, err, fiber.StatusUnprocessableEntity, utils.FailedToDeleteNodeMsg, clusterID, nodeGroupID, "")
+	}
 	return c.JSON(resp)
 }
 func (a *appHandler) CreateNodeGroup(c *fiber.Ctx) error {
@@ -569,7 +595,10 @@ func (a *appHandler) CreateNodeGroup(c *fiber.Ctx) error {
 		return c.Status(fiber.StatusUnauthorized).JSON(
 			response.NewErrorResponseWithDetails(fiber.ErrUnauthorized, utils.UnauthorizedMsg, clusterID, "", ""))
 	}
-	resp, _ := a.appService.NodeGroups().CreateNodeGroup(ctx, authToken, clusterID, req)
+	resp, err := a.appService.NodeGroups().CreateNodeGroup(ctx, authToken, clusterID, req)
+	if err != nil {
+		return failure(c, err, fiber.StatusUnprocessableEntity, utils.FailedToCreateNodeGroupMsg, clusterID, "", "")
+	}
 	return c.JSON(resp)
 }
 
@@ -584,8 +613,7 @@ func (a *appHandler) DeleteNodeGroup(c *fiber.Ctx) error {
 	}
 	err := a.appService.NodeGroups().DeleteNodeGroup(ctx, authToken, clusterID, nodeGroupID)
 	if err != nil {
-		return c.Status(fiber.StatusUnprocessableEntity).JSON(
-			response.NewErrorResponseWithDetails(err, utils.FailedToDeleteNodeGroupMsg, clusterID, nodeGroupID, ""))
+		return failure(c, err, fiber.StatusUnprocessableEntity, utils.FailedToDeleteNodeGroupMsg, clusterID, nodeGroupID, "")
 	}
 	return c.JSON(err)
 }
@@ -603,7 +631,10 @@ func (a *appHandler) UpdateKubeconfig(c *fiber.Ctx) error {
 		return c.Status(fiber.StatusUnauthorized).JSON(
 			response.NewErrorResponseWithDetails(fiber.ErrUnauthorized, utils.UnauthorizedMsg, clusterID, "", ""))
 	}
-	resp, _ := a.appService.Cluster().UpdateKubeConfig(ctx, authToken, clusterID, req)
+	resp, err := a.appService.Cluster().UpdateKubeConfig(ctx, authToken, clusterID, req)
+	if err != nil {
+		return failure(c, err, fiber.StatusUnprocessableEntity, utils.FailedToUpdateKubeconfigMsg, clusterID, "", "")
+	}
 	return c.JSON(response.NewSuccessResponse(resp))
 }
 
@@ -622,8 +653,7 @@ func (a *appHandler) UpdateCluster(c *fiber.Ctx) error {
 	}
 	resp, err := a.appService.Cluster().UpdateCluster(ctx, authToken, clusterID, req)
 	if err != nil {
-		return c.Status(fiber.StatusUnprocessableEntity).JSON(
-			response.NewErrorResponseWithDetails(err, utils.FailedToUpdateClusterMsg, clusterID, "", ""))
+		return failure(c, err, fiber.StatusUnprocessableEntity, utils.FailedToUpdateClusterMsg, clusterID, "", "")
 	}
 	return c.JSON(response.NewSuccessResponse(resp))
 }
@@ -636,6 +666,9 @@ func (a *appHandler) GetClusterErrors(c *fiber.Ctx) error {
 		return c.Status(fiber.StatusUnauthorized).JSON(
 			response.NewErrorResponseWithDetails(fiber.ErrUnauthorized, utils.UnauthorizedMsg, clusterID, "", ""))
 	}
-	resp, _ := a.appService.Cluster().GetClusterErrors(ctx, authToken, clusterID)
+	resp, err := a.appService.Cluster().GetClusterErrors(ctx, authToken, clusterID)
+	if err != nil {
+		return failure(c, err, fiber.StatusUnprocessableEntity, utils.FailedToGetClusterErrorsMsg, clusterID, "", "")
+	}
 	return c.JSON(response.NewSuccessResponse(resp))
 }

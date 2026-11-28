@@ -18,9 +18,23 @@ import (
 	"github.com/vmindtech/vke/pkg/constants"
 )
 
-// ErrAuthTokenRejected means Keystone answered and refused the token for the project (401/403/404 or a
-// different project id). Retrying with the same token cannot succeed, unlike transport or 5xx failures.
+// ErrAuthTokenRejected means the token may not act on the project: Keystone does not accept it, it is scoped
+// to another project (or to none), or its user is not a member of the project. Retrying with the same token
+// cannot succeed, unlike transport or 5xx failures. One of the reasons below is always wrapped next to it.
 var ErrAuthTokenRejected = errors.New(constants.ErrAuthTokenRejected)
+
+var (
+	// ErrAuthTokenNotAccepted: Keystone answered 401/403/404 for the token (invalid, expired or revoked).
+	ErrAuthTokenNotAccepted = errors.New(constants.ErrAuthTokenNotAccepted)
+	// ErrAuthTokenProjectMismatch: the token is valid but scoped to another project, or to no project at all.
+	ErrAuthTokenProjectMismatch = errors.New(constants.ErrAuthTokenProjectMismatch)
+	// ErrAuthTokenNotProjectMember: the token is scoped to the project but its user has no member role there.
+	ErrAuthTokenNotProjectMember = errors.New(constants.ErrAuthTokenNotProjectMember)
+)
+
+func rejectToken(reason error, detail string) error {
+	return fmt.Errorf("%w: %w: %s", ErrAuthTokenRejected, reason, detail)
+}
 
 type IIdentityService interface {
 	CheckAuthToken(ctx context.Context, authToken, projectID string) error
@@ -41,55 +55,69 @@ func NewIdentityService(logger *logrus.Logger) IIdentityService {
 	}
 }
 
+// CheckAuthToken authorizes authToken for projectUUID: the token must be scoped to exactly that project and
+// its user must hold the project member role (OPENSTACK_USER_OR_MEMBER_ROLE) there.
+//
+// Being able to read the project is not enough: cloud admins, domain or system readers and tokens scoped to
+// another project can all GET /v3/projects/{id} without belonging to it, and a token scoped elsewhere would
+// make every later OpenStack call (application credential, servers, ports) land in that other project.
 func (i *identityService) CheckAuthToken(ctx context.Context, authToken, projectUUID string) error {
-	token := strings.Clone(authToken)
-	r, err := http.NewRequest("GET", fmt.Sprintf("%s/%s/%s", config.GlobalConfig.GetEndpointsConfig().IdentityEndpoint, constants.ProjectPath, projectUUID), nil)
-	if err != nil {
-		i.logger.WithError(err).Error("failed to create request")
-		return err
+	if strings.TrimSpace(authToken) == "" {
+		return rejectToken(ErrAuthTokenNotAccepted, "empty token")
 	}
-	r.Header = make(http.Header)
-	r.Header.Add("X-Auth-Token", token)
-
-	resp, err := i.client.Do(r)
-	if err != nil {
-		i.logger.WithError(err).Error("failed to send request")
-		return err
+	if strings.TrimSpace(projectUUID) == "" {
+		// Nothing owns a resource without a project, so no token can be a member of it.
+		return rejectToken(ErrAuthTokenProjectMismatch, "no project to authorize against")
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		// i.logger.Errorf("failed to check auth token, status code: %v, error msg: %v", resp.StatusCode, resp.Status)
-		// if err != nil {
-		// 	log.Fatalln(err)
-		// }
-		switch resp.StatusCode {
-		case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
-			return fmt.Errorf("%w: failed to check auth token, status code: %v, error msg: %v", ErrAuthTokenRejected, resp.StatusCode, resp.Status)
-		}
-		return fmt.Errorf("failed to check auth token, status code: %v, error msg: %v", resp.StatusCode, resp.Status)
+	memberRole := strings.TrimSpace(config.GlobalConfig.GetOpenstackRolesConfig().OpenstackMemberOrUserRole)
+	if memberRole == "" {
+		// Not a rejection: the token may be fine, VKE just cannot tell. Fails closed until configured.
+		i.logger.Error("OPENSTACK_USER_OR_MEMBER_ROLE is not set; no token can be authorized")
+		return errors.New("OPENSTACK_USER_OR_MEMBER_ROLE must be set to authorize tokens")
 	}
 
-	var respDecoder resource.GetProjectDetailsResponse
-
-	err = json.NewDecoder(resp.Body).Decode(&respDecoder)
+	token, err := i.validateToken(ctx, authToken)
 	if err != nil {
-		i.logger.WithError(err).Error("failed to decode response")
 		return err
 	}
 
-	if respDecoder.Project.ID != projectUUID {
-		i.logger.Error("failed to check auth token, project id mismatch")
-		return fmt.Errorf("%w: failed to check auth token, project id mismatch", ErrAuthTokenRejected)
+	logFields := logrus.Fields{
+		"projectUUID":      projectUUID,
+		"tokenProjectUUID": token.Project.ID,
+		"tokenUserID":      token.User.ID,
+	}
+	if token.Project.ID != projectUUID {
+		i.logger.WithFields(logFields).Warn("auth token rejected: not scoped to the project")
+		return rejectToken(ErrAuthTokenProjectMismatch, "token scope does not match the project")
+	}
+	if !tokenHasRole(token, memberRole) {
+		i.logger.WithFields(logFields).WithField("requiredRole", memberRole).Warn("auth token rejected: user is not a project member")
+		return rejectToken(ErrAuthTokenNotProjectMember, fmt.Sprintf("role %q is required", memberRole))
 	}
 
 	return nil
 }
-func (i *identityService) GetTokenDetail(ctx context.Context, authToken string) (string, error) {
+
+// tokenHasRole compares role names the way oslo.policy does (case-insensitively). Keystone lists implied
+// roles too, so a project admin whose admin role implies member passes as well.
+func tokenHasRole(token resource.Token, role string) bool {
+	for _, tokenRole := range token.Roles {
+		if strings.EqualFold(strings.TrimSpace(tokenRole.Name), role) {
+			return true
+		}
+	}
+	return false
+}
+
+// validateToken asks Keystone for the token's own user, scope and roles. Every token may validate itself
+// (Keystone's token_subject rule), so VKE needs no identity of its own to do this.
+func (i *identityService) validateToken(ctx context.Context, authToken string) (resource.Token, error) {
 	token := strings.Clone(authToken)
-	r, err := http.NewRequest("GET", fmt.Sprintf("%s/%s", config.GlobalConfig.GetEndpointsConfig().IdentityEndpoint, constants.TokenPath), nil)
+	// nocatalog: the service catalog is by far the largest part of the answer and nothing here reads it.
+	r, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/%s?nocatalog", config.GlobalConfig.GetEndpointsConfig().IdentityEndpoint, constants.TokenPath), nil)
 	if err != nil {
 		i.logger.WithError(err).Error("failed to create request")
-		return "", err
+		return resource.Token{}, err
 	}
 	r.Header = make(http.Header)
 	r.Header.Add("X-Auth-Token", token)
@@ -98,15 +126,15 @@ func (i *identityService) GetTokenDetail(ctx context.Context, authToken string) 
 	resp, err := i.client.Do(r)
 	if err != nil {
 		i.logger.WithError(err).Error("failed to send request")
-		return "", err
+		return resource.Token{}, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		// i.logger.Errorf("failed to check auth token, status code: %v, error msg: %v", resp.StatusCode, resp.Status)
-		// if err != nil {
-		// 	log.Fatalln(err)
-		// }
-		return "", fmt.Errorf("failed to check auth token, status code: %v, error msg: %v", resp.StatusCode, resp.Status)
+		switch resp.StatusCode {
+		case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
+			return resource.Token{}, rejectToken(ErrAuthTokenNotAccepted, fmt.Sprintf("failed to check auth token, status code: %v, error msg: %v", resp.StatusCode, resp.Status))
+		}
+		return resource.Token{}, fmt.Errorf("failed to check auth token, status code: %v, error msg: %v", resp.StatusCode, resp.Status)
 	}
 
 	var respDecoder resource.GetTokenDetailsResponse
@@ -114,9 +142,21 @@ func (i *identityService) GetTokenDetail(ctx context.Context, authToken string) 
 	err = json.NewDecoder(resp.Body).Decode(&respDecoder)
 	if err != nil {
 		i.logger.WithError(err).Error("failed to decode response")
+		return resource.Token{}, err
+	}
+	if respDecoder.Token.User.ID == "" {
+		// 200 without a user is not a token validation answer (wrong endpoint, proxy page); never trust it.
+		return resource.Token{}, errors.New("failed to check auth token, identity service returned no token user")
+	}
+	return respDecoder.Token, nil
+}
+
+func (i *identityService) GetTokenDetail(ctx context.Context, authToken string) (string, error) {
+	token, err := i.validateToken(ctx, authToken)
+	if err != nil {
 		return "", err
 	}
-	return respDecoder.Token.User.ID, nil
+	return token.User.ID, nil
 }
 
 func (i *identityService) CreateApplicationCredential(ctx context.Context, clusterUUID, authToken string) (resource.CreateApplicationCredentialResponse, error) {

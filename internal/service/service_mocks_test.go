@@ -1144,6 +1144,21 @@ func (mr *MockINodeGroupsServiceMockRecorder) GetNodeGroupsByClusterUUID(ctx, cl
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetNodeGroupsByClusterUUID", reflect.TypeOf((*MockINodeGroupsService)(nil).GetNodeGroupsByClusterUUID), ctx, clusterUUID)
 }
 
+// GetNodes mocks base method.
+func (m *MockINodeGroupsService) GetNodes(ctx context.Context, authToken, clusterID, nodeGroupID string) ([]resource.Servers, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetNodes", ctx, authToken, clusterID, nodeGroupID)
+	ret0, _ := ret[0].([]resource.Servers)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetNodes indicates an expected call of GetNodes.
+func (mr *MockINodeGroupsServiceMockRecorder) GetNodes(ctx, authToken, clusterID, nodeGroupID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetNodes", reflect.TypeOf((*MockINodeGroupsService)(nil).GetNodes), ctx, authToken, clusterID, nodeGroupID)
+}
+
 // UpdateNodeGroups mocks base method.
 func (m *MockINodeGroupsService) UpdateNodeGroups(ctx context.Context, authToken, clusterID, nodeGroupID string, req request.UpdateNodeGroupRequest) (resource.UpdateNodeGroupResponse, error) {
 	m.ctrl.T.Helper()

@@ -162,6 +162,65 @@ func TestUpdateNodeGroups(t *testing.T) {
 	}
 }
 
+// A body without minNodes/maxNodes used to panic on the nil dereference. It is refused only after the
+// caller was authorized, so a rejected token gets the same answer whatever it sends.
+func TestUpdateNodeGroups_MissingSizesWriteNothing(t *testing.T) {
+	size := uint32(2)
+	for name, req := range map[string]request.UpdateNodeGroupRequest{
+		"no sizes": {},
+		"min only": {MinNodes: &size},
+		"max only": {MaxNodes: &size},
+	} {
+		t.Run(name, func(t *testing.T) {
+			svc, m := newNodeGroupsServiceForTest(t)
+			m.clusters.EXPECT().GetClusterByUUID(gomock.Any(), "cid-1").Return(nodeGroupsTestCluster(), nil)
+			m.identity.EXPECT().CheckAuthToken(gomock.Any(), "tok", "p1").Return(nil)
+			m.nodeGroups.EXPECT().GetNodeGroupByUUID(gomock.Any(), "ng-1").Return(nodeGroupsTestGroup(), nil)
+			// no UpdateNodeGroups expectation
+
+			_, err := svc.UpdateNodeGroups(context.Background(), "tok", "cid-1", "ng-1", req)
+			require.ErrorContains(t, err, "minNodes and maxNodes are required")
+		})
+	}
+}
+
+func TestGetNodes_ListsInstancesOfTheClustersNodeGroup(t *testing.T) {
+	svc, m := newNodeGroupsServiceForTest(t)
+	want := []resource.Servers{{ClusterUUID: "cid-1", NodeGroupUUID: "ng-1", Id: "openstack:///server-1"}}
+	gomock.InOrder(
+		m.clusters.EXPECT().GetClusterByUUID(gomock.Any(), "cid-1").Return(nodeGroupsTestCluster(), nil),
+		m.identity.EXPECT().CheckAuthToken(gomock.Any(), "tok", "p1").Return(nil),
+		m.nodeGroups.EXPECT().GetNodeGroupByUUID(gomock.Any(), "ng-1").Return(nodeGroupsTestGroup(), nil),
+		m.compute.EXPECT().GetInstances(gomock.Any(), "tok", "ng-1").Return(want, nil),
+	)
+
+	got, err := svc.GetNodes(context.Background(), "tok", "cid-1", "ng-1")
+	require.NoError(t, err)
+	assert.Equal(t, want, got)
+}
+
+// The caller is authorized for the cluster in the URL before the node group is even looked up; the route
+// used to authorize against whatever cluster the node group ID pointed to and ignore the URL's cluster.
+func TestGetNodes_RejectedTokenReadsNoNodeGroup(t *testing.T) {
+	for _, stage := range []string{"cluster lookup", "auth"} {
+		t.Run(stage, func(t *testing.T) {
+			svc, m := newNodeGroupsServiceForTest(t)
+			boom := errors.New(stage + " failed")
+			if stage == "cluster lookup" {
+				m.clusters.EXPECT().GetClusterByUUID(gomock.Any(), "cid-1").Return(nil, boom)
+			} else {
+				m.clusters.EXPECT().GetClusterByUUID(gomock.Any(), "cid-1").Return(nodeGroupsTestCluster(), nil)
+				m.identity.EXPECT().CheckAuthToken(gomock.Any(), "tok", "p1").Return(boom)
+			}
+			// no node group / compute expectation
+
+			got, err := svc.GetNodes(context.Background(), "tok", "cid-1", "ng-1")
+			require.ErrorIs(t, err, boom)
+			assert.Empty(t, got)
+		})
+	}
+}
+
 // The token only proves access to the cluster named in the request; a node group ID that belongs to another
 // cluster (or does not exist) must be refused before anything is read from OpenStack or written to the DB.
 func TestNodeGroupOperations_RejectNodeGroupOutsideCluster(t *testing.T) {
@@ -169,6 +228,10 @@ func TestNodeGroupOperations_RejectNodeGroupOutsideCluster(t *testing.T) {
 	operations := map[string]func(svc *nodeGroupsService) error{
 		"get": func(svc *nodeGroupsService) error {
 			_, err := svc.GetNodeGroups(context.Background(), "tok", "cid-1", "ng-1")
+			return err
+		},
+		"list nodes": func(svc *nodeGroupsService) error {
+			_, err := svc.GetNodes(context.Background(), "tok", "cid-1", "ng-1")
 			return err
 		},
 		"update": func(svc *nodeGroupsService) error {

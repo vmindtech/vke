@@ -92,6 +92,7 @@ func TestInitCreateCluster_NotFoundProceedsToCreate(t *testing.T) {
 	svc, m := newClusterServiceForTest(t)
 
 	m.clusters.EXPECT().GetClusterByUUID(gomock.Any(), "cid-1").Return(nil, gorm.ErrRecordNotFound)
+	m.identity.EXPECT().CheckAuthToken(gomock.Any(), "tok", "p1").Return(nil)
 	m.clusters.EXPECT().ClusterNameExists(gomock.Any(), "p1", "demo").Return(true, nil)
 
 	err := svc.InitCreateCluster(context.Background(), "tok", initCreateRequest(), "cid-1")
@@ -102,6 +103,7 @@ func TestInitCreateCluster_DuplicateName(t *testing.T) {
 	svc, m := newClusterServiceForTest(t)
 
 	m.clusters.EXPECT().GetClusterByUUID(gomock.Any(), "cid-1").Return(nil, nil)
+	m.identity.EXPECT().CheckAuthToken(gomock.Any(), "tok", "p1").Return(nil)
 	m.clusters.EXPECT().ClusterNameExists(gomock.Any(), "p1", "demo").Return(true, nil)
 
 	err := svc.InitCreateCluster(context.Background(), "tok", initCreateRequest(), "cid-1")
@@ -112,6 +114,7 @@ func TestInitCreateCluster_MissingFlavors(t *testing.T) {
 	svc, m := newClusterServiceForTest(t)
 
 	m.clusters.EXPECT().GetClusterByUUID(gomock.Any(), "cid-1").Return(nil, nil)
+	m.identity.EXPECT().CheckAuthToken(gomock.Any(), "tok", "p1").Return(nil)
 	m.clusters.EXPECT().ClusterNameExists(gomock.Any(), "p1", "demo").Return(false, nil)
 
 	req := initCreateRequest()
@@ -120,13 +123,15 @@ func TestInitCreateCluster_MissingFlavors(t *testing.T) {
 	require.ErrorContains(t, err, "masterInstanceFlavorUUID are required")
 }
 
+// Whether a cluster name is taken in a project is only a member's business: a rejected token gets its
+// rejection, not the 409 that would confirm the name, and nothing of the project is read for it.
 func TestInitCreateCluster_AuthFailure(t *testing.T) {
 	svc, m := newClusterServiceForTest(t)
 
 	m.clusters.EXPECT().GetClusterByUUID(gomock.Any(), "cid-1").Return(nil, nil)
-	m.clusters.EXPECT().ClusterNameExists(gomock.Any(), "p1", "demo").Return(false, nil)
 	boom := errors.New("keystone 401")
 	m.identity.EXPECT().CheckAuthToken(gomock.Any(), "tok", "p1").Return(boom)
+	// no ClusterNameExists / CreateApplicationCredential expectation
 
 	err := svc.InitCreateCluster(context.Background(), "tok", initCreateRequest(), "cid-1")
 	require.ErrorIs(t, err, boom)

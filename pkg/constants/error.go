@@ -13,6 +13,10 @@ const (
 	ErrAuthTokenExpired     = "Authentication token has expired"
 	ErrAuthTokenMissing     = "Authentication token is missing"
 	ErrAuthTokenRejected    = "auth token rejected for project"
+	// Reasons a token is rejected; each is reported together with ErrAuthTokenRejected.
+	ErrAuthTokenNotAccepted      = "auth token is not accepted by the identity service"
+	ErrAuthTokenProjectMismatch  = "auth token is not scoped to the project"
+	ErrAuthTokenNotProjectMember = "auth token user is not a member of the project"
 
 	// Cluster Creation Errors
 	ErrClusterCreateFailed   = "Cluster creation process failed"
@@ -42,6 +46,7 @@ const (
 	ErrNodeGroupUpdateFailed  = "Failed to update node groups"
 	ErrNodeGroupScalingFailed = "Failed to scale node groups"
 	ErrNodeGroupNotFound      = "node group not found in cluster"
+	ErrNodeNotFound           = "node not found in node group"
 
 	// Compute Errors
 	ErrComputeCreateFailed            = "Failed to create compute instance"

@@ -124,6 +124,20 @@ func (m *MockIClusterService) EXPECT() *MockIClusterServiceMockRecorder {
 	return m.recorder
 }
 
+// AuthorizeProject mocks base method.
+func (m *MockIClusterService) AuthorizeProject(ctx context.Context, authToken, projectID string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "AuthorizeProject", ctx, authToken, projectID)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// AuthorizeProject indicates an expected call of AuthorizeProject.
+func (mr *MockIClusterServiceMockRecorder) AuthorizeProject(ctx, authToken, projectID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AuthorizeProject", reflect.TypeOf((*MockIClusterService)(nil).AuthorizeProject), ctx, authToken, projectID)
+}
+
 // CreateAuditLog mocks base method.
 func (m *MockIClusterService) CreateAuditLog(ctx context.Context, clusterUUID, projectUUID, event string) error {
 	m.ctrl.T.Helper()
@@ -1424,6 +1438,21 @@ func (m *MockINodeGroupsService) GetNodeGroupsByClusterUUID(ctx context.Context,
 func (mr *MockINodeGroupsServiceMockRecorder) GetNodeGroupsByClusterUUID(ctx, clusterUUID any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetNodeGroupsByClusterUUID", reflect.TypeOf((*MockINodeGroupsService)(nil).GetNodeGroupsByClusterUUID), ctx, clusterUUID)
+}
+
+// GetNodes mocks base method.
+func (m *MockINodeGroupsService) GetNodes(ctx context.Context, authToken, clusterID, nodeGroupID string) ([]resource.Servers, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetNodes", ctx, authToken, clusterID, nodeGroupID)
+	ret0, _ := ret[0].([]resource.Servers)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetNodes indicates an expected call of GetNodes.
+func (mr *MockINodeGroupsServiceMockRecorder) GetNodes(ctx, authToken, clusterID, nodeGroupID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetNodes", reflect.TypeOf((*MockINodeGroupsService)(nil).GetNodes), ctx, authToken, clusterID, nodeGroupID)
 }
 
 // UpdateNodeGroups mocks base method.
