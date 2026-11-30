@@ -21,9 +21,10 @@ import (
 	"github.com/vmindtech/vke/pkg/constants"
 )
 
-// ErrAuthTokenRejected means the token may not act on the project: Keystone does not accept it, it is scoped
-// to another project (or to none), or its user is not a member of the project. Retrying with the same token
-// cannot succeed, unlike transport or 5xx failures. One of the reasons below is always wrapped next to it.
+// ErrAuthTokenRejected means the token may not do what was asked: Keystone does not accept it, it is scoped
+// to another project (or to none), its user is not a member of the project, or the work is reserved for the
+// cluster's own credential and the token is not that. Retrying with the same token cannot succeed, unlike
+// transport or 5xx failures. One of the reasons below is always wrapped next to it.
 var ErrAuthTokenRejected = errors.New(constants.ErrAuthTokenRejected)
 
 var (
@@ -33,6 +34,9 @@ var (
 	ErrAuthTokenProjectMismatch = errors.New(constants.ErrAuthTokenProjectMismatch)
 	// ErrAuthTokenNotProjectMember: the token is scoped to the project but its user has no member role there.
 	ErrAuthTokenNotProjectMember = errors.New(constants.ErrAuthTokenNotProjectMember)
+	// ErrAuthTokenNotClusterCredential: the token belongs to a project member, but it was not issued from
+	// the application credential of the cluster it tries to act for. See CheckClusterCredentialToken.
+	ErrAuthTokenNotClusterCredential = errors.New(constants.ErrAuthTokenNotClusterCredential)
 )
 
 func rejectToken(reason error, detail string) error {
@@ -45,6 +49,9 @@ var ErrApplicationCredentialRejected = errors.New(constants.ErrApplicationCreden
 
 type IIdentityService interface {
 	CheckAuthToken(ctx context.Context, authToken, projectID string) error
+	// CheckClusterCredentialToken is CheckAuthToken plus one more condition: the token was issued from
+	// applicationCredentialID, the in-cluster credential of the cluster the caller acts for.
+	CheckClusterCredentialToken(ctx context.Context, authToken, projectID, applicationCredentialID string) error
 	CreateApplicationCredential(ctx context.Context, clusterUUID, authToken string) (resource.CreateApplicationCredentialResponse, error)
 	CreateExpiringApplicationCredential(ctx context.Context, authToken, name, description string, expiresAt time.Time) (resource.CreateApplicationCredentialResponse, error)
 	DeleteApplicationCredential(ctx context.Context, authToken, projectID string) error
@@ -125,23 +132,62 @@ func redactSensitiveJSON(v any) {
 // another project can all GET /v3/projects/{id} without belonging to it, and a token scoped elsewhere would
 // make every later OpenStack call (application credential, servers, ports) land in that other project.
 func (i *identityService) CheckAuthToken(ctx context.Context, authToken, projectUUID string) error {
+	_, err := i.authorizeToken(ctx, authToken, projectUUID)
+	return err
+}
+
+// CheckClusterCredentialToken authorizes authToken for work that only a cluster itself may do: storing the
+// kubeconfig people later download for it. Everything CheckAuthToken requires is required here as well. On
+// top of that the token must have been issued from applicationCredentialID, the cluster's own in-cluster
+// credential.
+//
+// Project membership cannot carry this on its own: every user of the project is a member, and so is the
+// credential of every other cluster in it. Keystone names the application credential a token came from in
+// each validation answer and does not let such a token be exchanged for one without that mark, so the
+// comparison cannot be satisfied by any other credential of the project.
+func (i *identityService) CheckClusterCredentialToken(ctx context.Context, authToken, projectUUID, applicationCredentialID string) error {
+	token, err := i.authorizeToken(ctx, authToken, projectUUID)
+	if err != nil {
+		return err
+	}
+
+	logFields := logrus.Fields{
+		"projectUUID":                  projectUUID,
+		"tokenUserID":                  token.User.ID,
+		"tokenApplicationCredentialID": token.ApplicationCredential.ID,
+	}
+	if strings.TrimSpace(applicationCredentialID) == "" {
+		// Fails closed: without a credential on record nothing can prove to be this cluster.
+		i.logger.WithFields(logFields).Error("auth token rejected: the cluster has no application credential on record")
+		return rejectToken(ErrAuthTokenNotClusterCredential, "the cluster has no application credential on record")
+	}
+	if token.ApplicationCredential.ID != applicationCredentialID {
+		i.logger.WithFields(logFields).Warn("auth token rejected: not issued from the cluster's own credential")
+		return rejectToken(ErrAuthTokenNotClusterCredential, "token was not issued from the cluster's application credential")
+	}
+	return nil
+}
+
+// authorizeToken is the membership check behind every token-driven operation, and returns what Keystone
+// said about the token for callers that have to look at more than membership.
+func (i *identityService) authorizeToken(ctx context.Context, authToken, projectUUID string) (resource.Token, error) {
 	if strings.TrimSpace(authToken) == "" {
-		return rejectToken(ErrAuthTokenNotAccepted, "empty token")
+		return resource.Token{}, rejectToken(ErrAuthTokenNotAccepted, "empty token")
 	}
 	if strings.TrimSpace(projectUUID) == "" {
 		// Nothing owns a resource without a project, so no token can be a member of it.
-		return rejectToken(ErrAuthTokenProjectMismatch, "no project to authorize against")
+		return resource.Token{}, rejectToken(ErrAuthTokenProjectMismatch, "no project to authorize against")
 	}
 	memberRole := strings.TrimSpace(config.GlobalConfig.GetOpenstackRolesConfig().OpenstackMemberOrUserRole)
 	if memberRole == "" {
 		// Not a rejection: the token may be fine, VKE just cannot tell. Fails closed until configured.
 		i.logger.Error("OPENSTACK_USER_OR_MEMBER_ROLE is not set; no token can be authorized")
-		return errors.New("OPENSTACK_USER_OR_MEMBER_ROLE must be set to authorize tokens")
+		return resource.Token{}, errors.New("OPENSTACK_USER_OR_MEMBER_ROLE must be set to authorize tokens")
 	}
 
 	token, err := i.validateToken(ctx, authToken)
 	if err != nil {
-		return err
+		return resource.Token{}, err
 	}
 
 	logFields := logrus.Fields{
@@ -151,14 +197,14 @@ func (i *identityService) CheckAuthToken(ctx context.Context, authToken, project
 	}
 	if token.Project.ID != projectUUID {
 		i.logger.WithFields(logFields).Warn("auth token rejected: not scoped to the project")
-		return rejectToken(ErrAuthTokenProjectMismatch, "token scope does not match the project")
+		return resource.Token{}, rejectToken(ErrAuthTokenProjectMismatch, "token scope does not match the project")
 	}
 	if !tokenHasRole(token, memberRole) {
 		i.logger.WithFields(logFields).WithField("requiredRole", memberRole).Warn("auth token rejected: user is not a project member")
-		return rejectToken(ErrAuthTokenNotProjectMember, fmt.Sprintf("role %q is required", memberRole))
+		return resource.Token{}, rejectToken(ErrAuthTokenNotProjectMember, fmt.Sprintf("role %q is required", memberRole))
 	}
 
-	return nil
+	return token, nil
 }
 
 // tokenHasRole compares role names the way oslo.policy does (case-insensitively). Keystone lists implied

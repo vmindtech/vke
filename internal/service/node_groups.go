@@ -682,6 +682,12 @@ func (nodg *nodeGroupsService) CreateNodeGroup(ctx context.Context, authToken, c
 		return resource.CreateNodeGroupResponse{}, err
 	}
 
+	// Labels and taints are written into RKE2's config file on every node of the group, one per line;
+	// see node_values.go. Refused before anything is created for the group.
+	if !safeNodeValues(req.NodeGroupLabels...) || !safeNodeValues(req.NodeGroupTaints...) {
+		return resource.CreateNodeGroupResponse{}, ErrInvalidNodeValue
+	}
+
 	if req.NodeGroupTaints != nil {
 		for _, taint := range req.NodeGroupTaints {
 			if !strings.Contains(taint, "=") {

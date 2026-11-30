@@ -46,14 +46,38 @@ var nodeTokenRoutes = map[string]bool{
 // identityStub answers every token check with err and fails the test if a rejected caller gets VKE to
 // create, delete or use an application credential.
 type identityStub struct {
-	t      *testing.T
-	err    error
-	checks atomic.Int32
+	t   *testing.T
+	err error
+	// clusterCredentialErr is the answer to the stricter check when err is nil: the caller is a member of
+	// the project, and this says whether its token is the cluster's own credential as well.
+	clusterCredentialErr error
+	checks               atomic.Int32
+
+	mu sync.Mutex
+	// credentials are the application credential ids the stricter check was asked about.
+	credentials []string
 }
 
 func (i *identityStub) CheckAuthToken(context.Context, string, string) error {
 	i.checks.Add(1)
 	return i.err
+}
+
+func (i *identityStub) CheckClusterCredentialToken(_ context.Context, _, _, applicationCredentialID string) error {
+	i.checks.Add(1)
+	i.mu.Lock()
+	i.credentials = append(i.credentials, applicationCredentialID)
+	i.mu.Unlock()
+	if i.err != nil {
+		return i.err
+	}
+	return i.clusterCredentialErr
+}
+
+func (i *identityStub) askedCredentials() []string {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return append([]string(nil), i.credentials...)
 }
 
 func (i *identityStub) CreateApplicationCredential(context.Context, string, string) (resource.CreateApplicationCredentialResponse, error) {
@@ -241,6 +265,35 @@ func TestRoutes_RejectedTokenIsRefusedOnEveryRoute(t *testing.T) {
 			assert.GreaterOrEqual(t, protected, 18, "expected every cluster, kubeconfig and node group route")
 		})
 	}
+}
+
+// A member of the project is not enough to store a cluster's kubeconfig: the file is what everyone else
+// later runs kubectl with, so only the cluster's own credential may write it. The routes come from the
+// router, so a kubeconfig write route added later is held to this without touching the test.
+func TestRoutes_KubeconfigWritesNeedTheClustersOwnCredential(t *testing.T) {
+	identity := &identityStub{t: t, clusterCredentialErr: rejected(service.ErrAuthTokenNotClusterCredential)}
+	// The kubeconfigs table is a strict mock without expectations: a write fails the test.
+	app, _ := newRejectingApp(t, identity)
+
+	writes := 0
+	for _, r := range app.GetRoutes(true) {
+		if !strings.Contains(r.Path, "/kubeconfig") || r.Method == http.MethodGet || r.Method == http.MethodHead {
+			continue
+		}
+		writes++
+		before := len(identity.askedCredentials())
+
+		resp, err := app.Test(requestFor(r, "member-token"))
+		require.NoError(t, err, "%s %s", r.Method, r.Path)
+		_ = resp.Body.Close()
+
+		assert.Equal(t, http.StatusForbidden, resp.StatusCode, "%s %s", r.Method, r.Path)
+		asked := identity.askedCredentials()
+		if assert.Greater(t, len(asked), before, "%s %s accepted a project member without asking for the cluster's credential", r.Method, r.Path) {
+			assert.Equal(t, "ac-1", asked[len(asked)-1], "%s %s must ask for the credential on the cluster's own row", r.Method, r.Path)
+		}
+	}
+	assert.GreaterOrEqual(t, writes, 2, "expected the create and the update route of the kubeconfig")
 }
 
 // The two public routes stay public, and the list above names nothing that is not registered.

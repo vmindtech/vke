@@ -164,6 +164,12 @@ func (c *clusterService) InitCreateCluster(ctx context.Context, authToken string
 
 	request.NormalizeCreateClusterRequest(req)
 
+	// The version is passed to every node of the cluster; see node_values.go.
+	if !safeKubernetesVersion(req.KubernetesVersion) {
+		c.logger.WithField("clusterUUID", clusterUUID).Error("InitCreateCluster: kubernetes version rejected")
+		return ErrInvalidKubernetesVersion
+	}
+
 	if strings.TrimSpace(req.WorkerInstanceFlavorUUID) == "" || strings.TrimSpace(req.MasterInstanceFlavorUUID) == "" {
 		err := fmt.Errorf("workerInstanceFlavorUUID and masterInstanceFlavorUUID are required (got worker=%q master=%q)", req.WorkerInstanceFlavorUUID, req.MasterInstanceFlavorUUID)
 		c.logger.WithError(err).WithField("clusterUUID", clusterUUID).Error("InitCreateCluster: missing flavors")
@@ -2404,9 +2410,13 @@ func (c *clusterService) logClusterError(ctx context.Context, clusterUUID, error
 		clusterUUID = "unknown"
 	}
 
+	// The row is written after the request has returned. Fiber hands out URL parameters and form values
+	// as views into a buffer the next request reuses, so both strings are copied here: a view would be
+	// read at insert time, and the row would be filed under the cluster ID the next request carried,
+	// which may belong to another project.
 	errorRecord := &model.Error{
-		ClusterUUID:  clusterUUID,
-		ErrorMessage: errorMessage,
+		ClusterUUID:  strings.Clone(clusterUUID),
+		ErrorMessage: strings.Clone(errorMessage),
 		CreatedAt:    time.Now(),
 	}
 
@@ -2569,6 +2579,7 @@ func (c *clusterService) GetClusterDetails(ctx context.Context, authToken, clust
 		ClusterEndpoint:              cluster.ClusterEndpoint,
 		ClusterAPIAccess:             cluster.ClusterAPIAccess,
 		ClusterCertificateExpireDate: cluster.ClusterCertificateExpireDate,
+		KubeconfigPublicKey:          cluster.KubeconfigPublicKey,
 	}
 
 	nodeGroups, err := c.nodeGroupsService.GetNodeGroupsByClusterUUID(ctx, cluster.ClusterUUID)
@@ -3765,7 +3776,9 @@ func (c *clusterService) CreateKubeConfig(ctx context.Context, authToken string,
 		return resource.CreateKubeconfigResponse{}, fmt.Errorf("failed to get cluster")
 	}
 
-	err = c.identityService.CheckAuthToken(ctx, token, cluster.ClusterProjectUUID)
+	// A kubeconfig is what people later download and run kubectl with, so membership of the project is
+	// not enough to store one: only the cluster's own credential may.
+	err = c.identityService.CheckClusterCredentialToken(ctx, token, cluster.ClusterProjectUUID, cluster.ApplicationCredentialID)
 	if err != nil {
 		c.logger.WithError(err).WithFields(logrus.Fields{
 			"clusterUUID": req.ClusterID,
@@ -3773,15 +3786,17 @@ func (c *clusterService) CreateKubeConfig(ctx context.Context, authToken string,
 		return resource.CreateKubeconfigResponse{}, err
 	}
 
-	if !IsValidBase64(req.KubeConfig) {
-		c.logger.WithFields(logrus.Fields{
+	// Never stored as it arrived: see rebuildKubeconfig.
+	kubeconfig, err := rebuildKubeconfig(cluster, req.KubeConfig, time.Now())
+	if err != nil {
+		c.logger.WithError(err).WithFields(logrus.Fields{
 			"clusterUUID": req.ClusterID,
-		}).Error("failed to create kube config, invalid kube config")
-		c.logClusterErrorWithDetails(ctx, req.ClusterID, constants.ErrKubeconfigCreateFailed, "CreateKubeConfig", "failed to create kube config, invalid kube config")
-		return resource.CreateKubeconfigResponse{}, fmt.Errorf("failed to create kube config, invalid kube config")
+		}).Error("failed to create kube config, pushed kube config not accepted")
+		c.logClusterErrorWithDetails(ctx, req.ClusterID, constants.ErrKubeconfigCreateFailed, "CreateKubeConfig", err.Error())
+		return resource.CreateKubeconfigResponse{}, err
 	}
 
-	storedKubeConfig, err := protectKubeconfig(cluster, req.KubeConfig)
+	storedKubeConfig, err := protectKubeconfig(cluster, kubeconfig)
 	if err != nil {
 		c.logger.WithError(err).WithFields(logrus.Fields{
 			"clusterUUID": req.ClusterID,
@@ -3835,7 +3850,8 @@ func (c *clusterService) UpdateKubeConfig(ctx context.Context, authToken string,
 		return resource.UpdateKubeconfigResponse{}, fmt.Errorf("failed to get cluster")
 	}
 
-	err = c.identityService.CheckAuthToken(ctx, token, cluster.ClusterProjectUUID)
+	// As in CreateKubeConfig: only the cluster's own credential may replace its kubeconfig.
+	err = c.identityService.CheckClusterCredentialToken(ctx, token, cluster.ClusterProjectUUID, cluster.ApplicationCredentialID)
 	if err != nil {
 		c.logger.WithError(err).WithFields(logrus.Fields{
 			"clusterUUID": clusterID,
@@ -3843,15 +3859,17 @@ func (c *clusterService) UpdateKubeConfig(ctx context.Context, authToken string,
 		return resource.UpdateKubeconfigResponse{}, err
 	}
 
-	if !IsValidBase64(req.KubeConfig) {
-		c.logger.WithFields(logrus.Fields{
+	// Never stored as it arrived: see rebuildKubeconfig.
+	kubeconfig, err := rebuildKubeconfig(cluster, req.KubeConfig, time.Now())
+	if err != nil {
+		c.logger.WithError(err).WithFields(logrus.Fields{
 			"clusterUUID": clusterID,
-		}).Error("failed to update kube config, invalid kube config")
-		c.logClusterErrorSimple(ctx, clusterID, "failed to update kube config, invalid kube config", "UpdateKubeConfig")
-		return resource.UpdateKubeconfigResponse{}, fmt.Errorf("failed to update kube config, invalid kube config")
+		}).Error("failed to update kube config, pushed kube config not accepted")
+		c.logClusterErrorWithDetails(ctx, clusterID, constants.ErrKubeconfigUpdateFailed, "UpdateKubeConfig", err.Error())
+		return resource.UpdateKubeconfigResponse{}, err
 	}
 
-	storedKubeConfig, err := protectKubeconfig(cluster, req.KubeConfig)
+	storedKubeConfig, err := protectKubeconfig(cluster, kubeconfig)
 	if err != nil {
 		c.logger.WithError(err).WithFields(logrus.Fields{
 			"clusterUUID": clusterID,
@@ -3912,6 +3930,14 @@ func (c *clusterService) UpdateCluster(ctx context.Context, authToken, clusterID
 			"clusterUUID": clusterID,
 		}).Error("failed to update cluster")
 		return resource.UpdateClusterResponse{}, err
+	}
+
+	// The stored version is passed to every node added later; see node_values.go.
+	if !safeKubernetesVersion(req.ClusterVersion) {
+		c.logger.WithFields(logrus.Fields{
+			"clusterUUID": clusterID,
+		}).Error("failed to update cluster, kubernetes version rejected")
+		return resource.UpdateClusterResponse{}, ErrInvalidKubernetesVersion
 	}
 
 	oldAPIAccess := request.NormalizeClusterAPIAccessEnum(cluster.ClusterAPIAccess)

@@ -179,9 +179,9 @@ func TestCreateKubeConfig_EmptyClusterIDIsNotRecorded(t *testing.T) {
 func TestCreateKubeConfig_AuthFailureIsNotRecorded(t *testing.T) {
 	svc, m := newClusterServiceForTest(t)
 
-	m.clusters.EXPECT().GetClusterByUUID(gomock.Any(), "cid-1").Return(readTestCluster(), nil)
+	m.clusters.EXPECT().GetClusterByUUID(gomock.Any(), "cid-1").Return(pushTestCluster(), nil)
 	boom := errors.New("keystone 401")
-	m.identity.EXPECT().CheckAuthToken(gomock.Any(), "tok", "proj-1").Return(boom)
+	m.identity.EXPECT().CheckClusterCredentialToken(gomock.Any(), "tok", "proj-1", pushCredential).Return(boom)
 
 	_, err := svc.CreateKubeConfig(context.Background(), "tok", requestCreateKubeconfig("cid-1"))
 	require.ErrorIs(t, err, boom)

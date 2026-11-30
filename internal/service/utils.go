@@ -42,6 +42,14 @@ func GenerateUserDataFromTemplate(
 		// Without it the node has no way to get its join secrets.
 		return "", errors.New("node user data needs a bootstrap token")
 	}
+	// The last point before the values leave VKE: whatever the request checks let through, and whatever
+	// an older build stored, a node is never started with a value its agent could misread. See node_values.go.
+	if !safeKubernetesVersion(kubeVersion) {
+		return "", ErrInvalidKubernetesVersion
+	}
+	if !safeNodeValues(rke2NodeLabel, rke2NodeTaints) {
+		return "", ErrInvalidNodeValue
+	}
 	shFile := "scripts/rke2-init-sh.tpl"
 	t, err := template.ParseFiles(shFile)
 	if err != nil {

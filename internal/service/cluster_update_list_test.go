@@ -182,6 +182,28 @@ func TestGetClusterDetails_SplitsMasterAndWorkers(t *testing.T) {
 	require.Len(t, got.ClusterWorkerServerGroups, 2)
 }
 
+// The details tell a caller whether the cluster's kubeconfig is encrypted to a key of theirs, and to
+// which one. Without a key the field is empty: that kubeconfig is readable by VKE.
+func TestGetClusterDetails_ReportsTheKubeconfigPublicKey(t *testing.T) {
+	const key = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p"
+	for name, stored := range map[string]string{"with a key": key, "without a key": ""} {
+		t.Run(name, func(t *testing.T) {
+			svc, m := newClusterServiceForTest(t)
+
+			cluster := readTestCluster()
+			cluster.ClusterSubnets = datatypes.JSON(`["sub-1"]`)
+			cluster.KubeconfigPublicKey = stored
+			m.clusters.EXPECT().GetClusterByUUID(gomock.Any(), "cid-1").Return(cluster, nil)
+			m.identity.EXPECT().CheckAuthToken(gomock.Any(), "tok", "proj-1").Return(nil)
+			m.nodeGroups.EXPECT().GetNodeGroupsByClusterUUID(gomock.Any(), "cid-1").Return(nil, nil)
+
+			got, err := svc.GetClusterDetails(context.Background(), "tok", "cid-1")
+			require.NoError(t, err)
+			assert.Equal(t, stored, got.KubeconfigPublicKey)
+		})
+	}
+}
+
 func TestGetClusterDetails_NotFoundIsAnError(t *testing.T) {
 	svc, m := newClusterServiceForTest(t)
 

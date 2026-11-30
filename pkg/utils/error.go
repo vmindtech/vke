@@ -14,6 +14,8 @@ const (
 	ValidationMsg         = "The given data was invalid."
 	UnauthorizedMsg       = "Authentication failed."
 	ForbiddenMsg          = "The token is not authorized for this project."
+	// ClusterCredentialRequiredMsg answers a project member whose token is not the cluster's own credential.
+	ClusterCredentialRequiredMsg = "Only the cluster's own credential may do this."
 	BodyParserMsg         = "The given values could not be parsed."
 	ClusterNameConflictMsg = "A cluster with this name already exists in the project."
 

@@ -164,6 +164,10 @@ The join token stays in `/etc/rancher/rke2/config.yaml` on each node, and the in
 
 The node agent pushes the kubeconfig to VKE (`POST /kubeconfig` at create, `PUT /kubeconfig/:cluster_id` when cluster-agent renews certificates), authenticated with the in-cluster credential. How VKE stores it depends on whether the cluster was created with a kubeconfig public key.
 
+Only the cluster itself can store its kubeconfig. Both push routes require a token that Keystone issued from the cluster's own in-cluster credential. The token of a project member, and the credential of another cluster in the same project, are answered with `403`.
+
+VKE does not store the pushed file either. It reads three values out of it: the cluster CA, the client certificate, and the client key. It checks that they parse, that the key belongs to the certificate, and that the certificate has not expired. Then it writes the kubeconfig itself, with one cluster, one user, and one context, and with the API server address taken from its own record of the cluster. A push that carries any other field, such as `exec`, `auth-provider`, a token, a proxy, `insecure-skip-tls-verify`, or a path to a file, is refused with `422`, and the reason is added to the cluster's error list. A kubeconfig stored by this build therefore cannot make `kubectl` run a program or talk to another server. Kubeconfigs stored by older builds are not rewritten; each is replaced the next time its cluster pushes.
+
 **With `kubeconfigPublicKey` (recommended).** The create request carries an [age](https://age-encryption.org) public key. VKE encrypts every pushed kubeconfig to that key and stores only the result. It holds the public half alone, so it can never decrypt a kubeconfig, and neither can anyone who obtains the database or `VKE_ENCRYPTION_KEY`. The secret half is the cluster's own key: generate it on the client, show it once, and never send it to VKE.
 
 ```sh
@@ -267,7 +271,9 @@ curl -s -X POST localhost/api/v1/cluster \
   }'
 ```
 
-`kubeconfigPublicKey` is optional unless `KUBECONFIG_REQUIRE_PUBLIC_KEY` is set; see [Kubeconfig](#kubeconfig) for what it changes.
+`kubeconfigPublicKey` is optional unless `KUBECONFIG_REQUIRE_PUBLIC_KEY` is set; see [Kubeconfig](#kubeconfig) for what it changes. The response repeats the key that was stored as `kubeconfig_public_key`, and so does `GET /api/v1/cluster/<cluster_uuid>?details=true`. A client that sent a key should check that it comes back: if it is missing, the cluster was created without it (for example by an older build that does not know the field) and its kubeconfig is readable by VKE.
+
+`kubernetesVersion` has to be shaped like a version (`v1.37.1+rke2r1`: letters, digits, `.`, `+`, `-`, `_`). It is handed to every node of the cluster, so anything else is refused, at create and at update. Node group labels and taints are refused if they contain a line break or a control character.
 
 The response carries `cluster_uuid` and `job_uuid` under `data`, with `cluster_status` set to `CREATING`. Poll `GET /api/v1/cluster/<cluster_uuid>` until `clusterStatus` is `Active`. While the worker runs, that field stays `Creating`. A failed step sets it to `Error`, and the message is available at `GET /api/v1/cluster/<cluster_uuid>/errors`. Then fetch the kubeconfig from `GET /api/v1/kubeconfig/<cluster_uuid>`. Repeating the create with the same `Idempotency-Key` returns the in-flight cluster instead of starting a second one.
 
@@ -343,12 +349,12 @@ Release images are published as `vmindtech/vke-application` on Docker Hub. There
 
 All cluster routes are under `/api/v1`. Send the OpenStack token in the `X-Auth-Token` header; the node bootstrap route is the one exception. Successful bodies use `{ "data": ... }`. Failures use `{ "error": { "code", "message", "cluster_uuid", "project_uuid" } }`.
 
-Every cluster, kubeconfig and node group route requires a token of a project member; node bootstrap, which takes the node's single-use token instead, is the only exception. On each call VKE asks Keystone to validate the token and accepts it only if it is scoped to the project that owns the cluster (for create and list, the project named in the request) and carries the role set in `OPENSTACK_USER_OR_MEMBER_ROLE` for that project. Tokens of cloud administrators scoped to another project, domain-scoped, system-scoped and unscoped tokens, and read-only project users are refused. This applies to application credential tokens as well, including the per-cluster credential the in-cluster components use.
+Every cluster, kubeconfig and node group route requires a token of a project member; node bootstrap, which takes the node's single-use token instead, is the only exception. On each call VKE asks Keystone to validate the token and accepts it only if it is scoped to the project that owns the cluster (for create and list, the project named in the request) and carries the role set in `OPENSTACK_USER_OR_MEMBER_ROLE` for that project. Tokens of cloud administrators scoped to another project, domain-scoped, system-scoped and unscoped tokens, and read-only project users are refused. This applies to application credential tokens as well, including the per-cluster credential the in-cluster components use. The two kubeconfig push routes ask for more: the token must come from the cluster's own in-cluster credential (see [Kubeconfig](#kubeconfig)).
 
 | Status | Meaning |
 | --- | --- |
 | `401` | No token was sent, or Keystone does not accept it (invalid, expired, or revoked). |
-| `403` | The token is valid but not scoped to the cluster's project, or its user lacks the member role there. |
+| `403` | The token is valid but not scoped to the cluster's project, or its user lacks the member role there. On a kubeconfig push: the token is a project member's but was not issued from the cluster's own credential. |
 
 A node group or node ID that does not belong to the cluster in the URL is refused, as is deleting an instance that is not a member of the named node group.
 
@@ -361,6 +367,8 @@ A node group or node ID that does not belong to the cluster in the URL is refuse
 | `PUT` | `/api/v1/cluster/:cluster_id` | Update stored cluster fields |
 | `DELETE` | `/api/v1/cluster/:cluster_id` | Issue the delete credential and enqueue `CLUSTER_DELETE`. Safe to repeat |
 | `GET` | `/api/v1/kubeconfig/:cluster_id` | Download kubeconfig: an age file when the cluster has a kubeconfig public key, otherwise the kubeconfig itself |
+| `POST` | `/api/v1/kubeconfig` | Called by vke-agent on the first control-plane node. Stores the cluster's kubeconfig. Accepts only the cluster's own credential |
+| `PUT` | `/api/v1/kubeconfig/:cluster_id` | Called by cluster-agent after a certificate renewal. Replaces the stored kubeconfig. Accepts only the cluster's own credential |
 | `GET` | `/api/v1/cluster/:cluster_id/errors` | Provisioning and runtime errors |
 | `GET` | `/api/v1/cluster/:cluster_id/flavors` | Flavors recorded for the cluster |
 | `GET` | `/api/v1/cluster/:cluster_id/nodegroups` | List node groups |

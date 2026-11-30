@@ -17,6 +17,7 @@ const (
 	ErrAuthTokenNotAccepted          = "auth token is not accepted by the identity service"
 	ErrAuthTokenProjectMismatch      = "auth token is not scoped to the project"
 	ErrAuthTokenNotProjectMember     = "auth token user is not a member of the project"
+	ErrAuthTokenNotClusterCredential = "auth token was not issued from the cluster's own credential"
 	ErrApplicationCredentialRejected = "application credential rejected"
 
 	// Cluster Creation Errors

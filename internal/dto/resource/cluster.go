@@ -13,6 +13,9 @@ type CreateClusterResponse struct {
 	ClusterStatus    string `json:"cluster_status"`
 	JobUUID          string `json:"job_uuid,omitempty"`
 	IdempotencyKey   string `json:"idempotency_key,omitempty"`
+	// KubeconfigPublicKey is the age public key stored for the cluster, as it is on the cluster's row,
+	// not as it was sent. Absent when the cluster has none: its kubeconfig is then readable by VKE.
+	KubeconfigPublicKey string `json:"kubeconfig_public_key,omitempty"`
 }
 
 type GetClusterDetailsResponse struct {
@@ -28,6 +31,9 @@ type GetClusterDetailsResponse struct {
 	ClusterEndpoint              string      `json:"cluster_endpoint"`
 	ClusterAPIAccess             string      `json:"cluster_api_access"`
 	ClusterCertificateExpireDate time.Time   `json:"cluster_certificate_expire_date"`
+	// KubeconfigPublicKey is the age public key the cluster's kubeconfig is encrypted to; empty when the
+	// cluster has none and its kubeconfig is readable by VKE. It is a public key, not a secret.
+	KubeconfigPublicKey string `json:"kubeconfig_public_key"`
 }
 
 type GetClusterResponse struct {

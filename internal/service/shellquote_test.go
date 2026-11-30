@@ -195,7 +195,15 @@ func TestGenerateUserDataFromTemplate_RequestValuesCannotRunCommands(t *testing.
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			attack := tt.attack
-			script := renderInitScript(t, attack, attack, attack, attack)
+			// The cluster name can be any text. A version that is not shaped like one, and a label or
+			// taint with a line break, never get as far as the script (see node_values_test.go), so
+			// those fields carry the attack only where it would be let through.
+			const version = "v1.30.4+rke2r1"
+			labels, taints := attack, attack
+			if !safeNodeValues(attack) {
+				labels, taints = "nodegroup-name=wg-1", "dedicated=gpu:NoSchedule"
+			}
+			script := renderInitScript(t, attack, version, labels, taints)
 
 			var agentLine string
 			for _, line := range strings.SplitAfter(script, "\n") {
@@ -221,9 +229,9 @@ func TestGenerateUserDataFromTemplate_RequestValuesCannotRunCommands(t *testing.
 			args := strings.Split(strings.TrimSuffix(stdout.String(), "\x00"), "\x00")
 			for _, want := range []string{
 				"--rke2ClusterName=" + attack,
-				"--kubeversion=" + attack,
-				"--rke2NodeLabel=" + attack,
-				"--rke2NodeTaints=" + attack,
+				"--kubeversion=" + version,
+				"--rke2NodeLabel=" + labels,
+				"--rke2NodeTaints=" + taints,
 				// Flags that follow the hostile values keep their own, single value.
 				"--rke2AgentVKEAPIEndpoint=https://vke.example.com/api/v1",
 				"--loadBalancerFloatingNetworkID=public-net-id",

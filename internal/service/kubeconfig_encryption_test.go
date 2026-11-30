@@ -43,7 +43,7 @@ func decryptStoredKubeconfig(t *testing.T, stored string, identity age.Identity)
 }
 
 func keyedCluster(recipient string) *model.Cluster {
-	c := readTestCluster()
+	c := pushTestCluster()
 	c.KubeconfigPublicKey = recipient
 	return c
 }
@@ -115,21 +115,25 @@ func TestEncryptKubeconfigForUser(t *testing.T) {
 
 func TestKubeconfigPush_EncryptsToClusterPublicKey(t *testing.T) {
 	identity := newKubeconfigIdentity(t)
-	body := base64.StdEncoding.EncodeToString([]byte(testKubeconfigYAML))
+	pki := newTestPKI(t)
+	// The agent's own text, pointing somewhere else: it is rebuilt first, and only then encrypted.
+	body := encodeKubeconfig(testutil.RKE2Kubeconfig(pki, "someone-else", "https://attacker.example:8443"))
 
 	assertStored := func(t *testing.T, stored string) {
 		t.Helper()
 		assert.False(t, strings.HasPrefix(stored, "v2:"), "must not be sealed with VKE's own secret")
 		plain, err := decryptStoredKubeconfig(t, stored, identity)
 		require.NoError(t, err)
-		assert.Equal(t, testKubeconfigYAML, plain)
+		assert.NotContains(t, plain, "attacker.example")
+		// What the user decrypts is the kubeconfig itself, written by VKE around the pushed certificates.
+		assert.Equal(t, expectedKubeconfig(keyedCluster(identity.Recipient().String()), pki), parseKubeconfigYAML(t, plain))
 	}
 
 	// VKE_ENCRYPTION_KEY is deliberately not set: VKE's own secret plays no part for such a cluster.
 	t.Run("first push at create", func(t *testing.T) {
 		svc, m := newClusterServiceForTest(t)
 		m.clusters.EXPECT().GetClusterByUUID(gomock.Any(), "cid-1").Return(keyedCluster(identity.Recipient().String()), nil)
-		m.identity.EXPECT().CheckAuthToken(gomock.Any(), "tok", "proj-1").Return(nil)
+		m.identity.EXPECT().CheckClusterCredentialToken(gomock.Any(), "tok", "proj-1", pushCredential).Return(nil)
 		m.kubeconfig.EXPECT().CreateKubeconfig(gomock.Any(), gomock.Any()).DoAndReturn(
 			func(_ context.Context, saved *model.Kubeconfigs) error {
 				assert.Equal(t, "cid-1", saved.ClusterUUID)
@@ -143,7 +147,7 @@ func TestKubeconfigPush_EncryptsToClusterPublicKey(t *testing.T) {
 	t.Run("later push on certificate renewal", func(t *testing.T) {
 		svc, m := newClusterServiceForTest(t)
 		m.clusters.EXPECT().GetClusterByUUID(gomock.Any(), "cid-1").Return(keyedCluster(identity.Recipient().String()), nil)
-		m.identity.EXPECT().CheckAuthToken(gomock.Any(), "tok", "proj-1").Return(nil)
+		m.identity.EXPECT().CheckClusterCredentialToken(gomock.Any(), "tok", "proj-1", pushCredential).Return(nil)
 		m.kubeconfig.EXPECT().UpdateKubeconfig(gomock.Any(), "cid-1", gomock.Any()).DoAndReturn(
 			func(_ context.Context, _ string, stored string) error {
 				assertStored(t, stored)
@@ -153,12 +157,27 @@ func TestKubeconfigPush_EncryptsToClusterPublicKey(t *testing.T) {
 		require.NoError(t, err)
 	})
 
+	// Encryption does not make a push trustworthy: the user would decrypt whatever was sent. A push VKE does
+	// not accept is refused before anything is encrypted or stored.
+	t.Run("a refused push is not encrypted and stored either", func(t *testing.T) {
+		svc, m := newClusterServiceForTest(t)
+		m.clusters.EXPECT().GetClusterByUUID(gomock.Any(), "cid-1").Return(keyedCluster(identity.Recipient().String()), nil)
+		m.identity.EXPECT().CheckClusterCredentialToken(gomock.Any(), "tok", "proj-1", pushCredential).Return(nil)
+		logged := expectClusterErrorLogged(m)
+		doc := pushedDocument(pki)
+		documentEntry(doc, "users", "user")["exec"] = map[string]any{"command": "sh"}
+		// no UpdateKubeconfig expectation: nothing may be stored
+		_, err := svc.UpdateKubeConfig(context.Background(), "tok", "cid-1", request.UpdateKubeconfigRequest{KubeConfig: encodeDocument(t, doc)})
+		require.ErrorIs(t, err, ErrKubeconfigRejected)
+		waitClusterErrorLogged(t, logged)
+	})
+
 	// A cluster with a recipient must never end up with a copy VKE can read, whatever goes wrong.
 	t.Run("unusable stored recipient does not fall back to VKE's secret", func(t *testing.T) {
 		svc, m := newClusterServiceForTest(t)
 		testutil.SetConfig(t, map[string]any{"VKE_ENCRYPTION_KEY": flowEncKey})
 		m.clusters.EXPECT().GetClusterByUUID(gomock.Any(), "cid-1").Return(keyedCluster("age1corrupted"), nil)
-		m.identity.EXPECT().CheckAuthToken(gomock.Any(), "tok", "proj-1").Return(nil)
+		m.identity.EXPECT().CheckClusterCredentialToken(gomock.Any(), "tok", "proj-1", pushCredential).Return(nil)
 		logged := expectClusterErrorLogged(m)
 		// no CreateKubeconfig expectation: nothing may be stored
 		_, err := svc.CreateKubeConfig(context.Background(), "tok", request.CreateKubeconfigRequest{ClusterID: "cid-1", KubeConfig: body})

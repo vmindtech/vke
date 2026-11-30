@@ -36,6 +36,12 @@ func tokenBody(scope string, roles ...string) string {
 
 func projectScope(id string) string { return `"project":{"id":"` + id + `","name":"demo"}` }
 
+// fromCredential is what Keystone adds to the validation answer of a token issued from an application
+// credential.
+func fromCredential(scope, id string) string {
+	return scope + `,"application_credential":{"id":"` + id + `","name":"credential-for-vke-cid-1-cluster","restricted":true}`
+}
+
 // The token must be scoped to the cluster's project and its user must hold the member role there. Being
 // able to read the project (the old check) let in everyone listed under "not a member" below.
 func TestCheckAuthToken(t *testing.T) {
@@ -98,10 +104,121 @@ func TestCheckAuthToken(t *testing.T) {
 			}
 			require.ErrorContains(t, err, tt.wantErr)
 			assert.Equal(t, tt.reason != nil, errors.Is(err, ErrAuthTokenRejected))
-			for _, reason := range []error{ErrAuthTokenNotAccepted, ErrAuthTokenProjectMismatch, ErrAuthTokenNotProjectMember} {
+			for _, reason := range []error{ErrAuthTokenNotAccepted, ErrAuthTokenProjectMismatch, ErrAuthTokenNotProjectMember, ErrAuthTokenNotClusterCredential} {
 				assert.Equal(t, reason == tt.reason, errors.Is(err, reason), "reason %v", reason)
 			}
 			assert.NotContains(t, err.Error(), "user-1", "the error is stored and shown to project users")
+		})
+	}
+}
+
+// Membership is the same for a user's own token and for a token of any application credential in the
+// project, the in-cluster credentials of other clusters included: none of that is told apart here.
+func TestCheckAuthToken_DoesNotLookAtTheCredential(t *testing.T) {
+	for name, scope := range map[string]string{
+		"user token":                   projectScope("p1"),
+		"application credential token": fromCredential(projectScope("p1"), "ac-1"),
+		"another cluster's credential": fromCredential(projectScope("p1"), "ac-2"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			serviceHTTPServer(t, serviceHTTPStep{method: "GET", uri: tokenValidationURI, status: 200, body: tokenBody(scope, "member")})
+			require.NoError(t, NewIdentityService(testutil.NopLogger()).CheckAuthToken(context.Background(), "tok", "p1"))
+		})
+	}
+}
+
+// Storing a cluster's kubeconfig is for that cluster alone: a member of the project is not enough, the
+// token has to come from the application credential on the cluster's row.
+func TestCheckClusterCredentialToken(t *testing.T) {
+	blank := " "
+	tests := []struct {
+		name   string
+		status int
+		body   string
+		// credential is the application credential on the cluster's row; nil stands for "ac-1".
+		credential *string
+		wantErr    string
+		reason     error // as in TestCheckAuthToken: nil means the failure is not a rejection
+	}{
+		{name: "token of the cluster's own credential", status: 200, body: tokenBody(fromCredential(projectScope("p1"), "ac-1"), "load-balancer_admin", "member")},
+
+		// members of the project who are not this cluster
+		{name: "project user's own token", status: 200, body: tokenBody(projectScope("p1"), "member"),
+			wantErr: "not issued from the cluster's application credential", reason: ErrAuthTokenNotClusterCredential},
+		{name: "project admin's own token", status: 200, body: tokenBody(projectScope("p1"), "admin", "member"),
+			wantErr: "not issued from the cluster's application credential", reason: ErrAuthTokenNotClusterCredential},
+		{name: "credential of another cluster in the project", status: 200, body: tokenBody(fromCredential(projectScope("p1"), "ac-2"), "member"),
+			wantErr: "not issued from the cluster's application credential", reason: ErrAuthTokenNotClusterCredential},
+		{name: "user's own application credential", status: 200, body: tokenBody(fromCredential(projectScope("p1"), "0f3c"), "member"),
+			wantErr: "not issued from the cluster's application credential", reason: ErrAuthTokenNotClusterCredential},
+		{name: "credential id differing only in case", status: 200, body: tokenBody(fromCredential(projectScope("p1"), "AC-1"), "member"),
+			wantErr: "not issued from the cluster's application credential", reason: ErrAuthTokenNotClusterCredential},
+		{name: "credential id that only contains the id", status: 200, body: tokenBody(fromCredential(projectScope("p1"), "ac-10"), "member"),
+			wantErr: "not issued from the cluster's application credential", reason: ErrAuthTokenNotClusterCredential},
+		{name: "credential object without an id", status: 200, body: tokenBody(projectScope("p1")+`,"application_credential":{"name":"ac-1"}`, "member"),
+			wantErr: "not issued from the cluster's application credential", reason: ErrAuthTokenNotClusterCredential},
+		{name: "credential named like the cluster's id", status: 200, body: tokenBody(projectScope("p1")+`,"application_credential":{"id":"other","name":"ac-1"}`, "member"),
+			wantErr: "not issued from the cluster's application credential", reason: ErrAuthTokenNotClusterCredential},
+
+		// A cluster without a credential on record is nobody's. A token that was not issued from any
+		// application credential carries an empty id too, and the two must never be taken for a match.
+		{name: "no credential on record, user token", status: 200, body: tokenBody(projectScope("p1"), "member"), credential: new(string),
+			wantErr: "no application credential on record", reason: ErrAuthTokenNotClusterCredential},
+		{name: "no credential on record, credential object without an id", status: 200, body: tokenBody(projectScope("p1")+`,"application_credential":{"id":""}`, "member"), credential: new(string),
+			wantErr: "no application credential on record", reason: ErrAuthTokenNotClusterCredential},
+		{name: "blank credential on record, user token", status: 200, body: tokenBody(projectScope("p1"), "member"), credential: &blank,
+			wantErr: "no application credential on record", reason: ErrAuthTokenNotClusterCredential},
+		{name: "no credential on record, credential token", status: 200, body: tokenBody(fromCredential(projectScope("p1"), "ac-1"), "member"), credential: new(string),
+			wantErr: "no application credential on record", reason: ErrAuthTokenNotClusterCredential},
+
+		// Everything CheckAuthToken refuses is refused here first, with its own reason.
+		{name: "the credential, scoped to another project", status: 200, body: tokenBody(fromCredential(projectScope("p2"), "ac-1"), "member"),
+			wantErr: "token scope does not match the project", reason: ErrAuthTokenProjectMismatch},
+		{name: "the credential, without the member role", status: 200, body: tokenBody(fromCredential(projectScope("p1"), "ac-1"), "load-balancer_admin"),
+			wantErr: `role "member" is required`, reason: ErrAuthTokenNotProjectMember},
+		{name: "token keystone does not accept", status: 401, body: `{}`, wantErr: "401", reason: ErrAuthTokenNotAccepted},
+		{name: "keystone unavailable", status: 503, body: `{}`, wantErr: "503"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			serviceHTTPServer(t, serviceHTTPStep{method: "GET", uri: tokenValidationURI, status: tt.status, body: tt.body,
+				check: func(r *http.Request) { assert.Equal(t, "tok", r.Header.Get("X-Subject-Token")) },
+			})
+			credential := "ac-1"
+			if tt.credential != nil {
+				credential = *tt.credential
+			}
+			err := NewIdentityService(testutil.NopLogger()).CheckClusterCredentialToken(context.Background(), "tok", "p1", credential)
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tt.wantErr)
+			assert.Equal(t, tt.reason != nil, errors.Is(err, ErrAuthTokenRejected))
+			for _, reason := range []error{ErrAuthTokenNotAccepted, ErrAuthTokenProjectMismatch, ErrAuthTokenNotProjectMember, ErrAuthTokenNotClusterCredential} {
+				assert.Equal(t, reason == tt.reason, errors.Is(err, reason), "reason %v", reason)
+			}
+			assert.NotContains(t, err.Error(), "user-1", "the error is stored and shown to project users")
+		})
+	}
+}
+
+// The same refusals without a request to Keystone as CheckAuthToken, whatever credential is asked for.
+func TestCheckClusterCredentialToken_RefusesWithoutAskingKeystone(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		token   string
+		project string
+		reason  error
+	}{
+		{"empty token", "", "p1", ErrAuthTokenNotAccepted},
+		{"empty project", "tok", "", ErrAuthTokenProjectMismatch},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			serviceHTTPServer(t) // no step: any request to Keystone fails the test
+			err := NewIdentityService(testutil.NopLogger()).CheckClusterCredentialToken(context.Background(), tt.token, tt.project, "ac-1")
+			require.ErrorIs(t, err, ErrAuthTokenRejected)
+			require.ErrorIs(t, err, tt.reason)
 		})
 	}
 }

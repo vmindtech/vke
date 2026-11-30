@@ -42,13 +42,18 @@ var errIdempotencyKeyInUse = errors.New("idempotency key is already used by anot
 
 // failure writes the answer for a failed service call. A rejected token always decides the status, whatever
 // the handler would otherwise answer: 401 when Keystone does not accept the token, 403 when it is valid but
-// its user is not a member of the resource's project. Clients read 2xx as "done" and 404 as "the resource is
-// gone", so neither may ever be the answer to an unauthorized call.
+// its user is not a member of the resource's project, or is a member asking for something only the cluster's
+// own credential may do. Clients read 2xx as "done" and 404 as "the resource is gone", so neither may ever be
+// the answer to an unauthorized call.
 func failure(c *fiber.Ctx, err error, status int, msg, clusterUUID, nodeGroupUUID, projectUUID string) error {
 	switch {
 	case errors.Is(err, service.ErrAuthTokenNotAccepted):
 		return c.Status(fiber.StatusUnauthorized).JSON(response.NewErrorResponseWithDetails(
 			utils.ErrorBag{Code: utils.UnauthorizedErrCode, Cause: err}, utils.UnauthorizedMsg, clusterUUID, nodeGroupUUID, projectUUID))
+	case errors.Is(err, service.ErrAuthTokenNotClusterCredential):
+		// A project member, so not the project message: the token is fine, the work is not theirs to do.
+		return c.Status(fiber.StatusForbidden).JSON(response.NewErrorResponseWithDetails(
+			utils.ErrorBag{Code: utils.ForbiddenErrCode, Cause: err}, utils.ClusterCredentialRequiredMsg, clusterUUID, nodeGroupUUID, projectUUID))
 	case errors.Is(err, service.ErrAuthTokenRejected):
 		return c.Status(fiber.StatusForbidden).JSON(response.NewErrorResponseWithDetails(
 			utils.ErrorBag{Code: utils.ForbiddenErrCode, Cause: err}, utils.ForbiddenMsg, clusterUUID, nodeGroupUUID, projectUUID))
@@ -230,9 +235,27 @@ func (a *appHandler) CreateCluster(c *fiber.Ctx) error {
 		ClusterStatus:  "CREATING",
 		JobUUID:        jobUUID,
 		IdempotencyKey: idemKey,
+		// Read back from the cluster's row; see storedKubeconfigPublicKey.
+		KubeconfigPublicKey: a.storedKubeconfigPublicKey(ctx, clusterUUID),
 	}
 
 	return c.JSON(response.NewSuccessResponse(resp))
+}
+
+// storedKubeconfigPublicKey returns the age public key the cluster's kubeconfig will be encrypted to, as
+// it is stored on the cluster's row. The create answer reports what was stored rather than what was
+// sent, so a caller that asked for an encrypted kubeconfig can tell whether it got one. Without this, a
+// build that does not know the field, or anything between the caller and this API that drops it, creates
+// a cluster whose kubeconfig VKE can read, and nobody notices until the first download.
+//
+// Empty when the cluster has no key or the row cannot be read: an answer never claims a key it has not
+// seen stored.
+func (a *appHandler) storedKubeconfigPublicKey(ctx context.Context, clusterUUID string) string {
+	cluster, err := a.appService.Repository().Cluster().GetClusterByUUID(ctx, clusterUUID)
+	if err != nil || cluster == nil {
+		return ""
+	}
+	return cluster.KubeconfigPublicKey
 }
 
 // ownCreateJob reports whether job is a create job of the project the caller was authorized for. The

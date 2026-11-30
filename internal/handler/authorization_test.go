@@ -54,6 +54,7 @@ func TestFailure_RejectedTokenDecidesStatus(t *testing.T) {
 		{"token not accepted by keystone", tokenError(service.ErrAuthTokenNotAccepted), http.StatusUnauthorized, "401"},
 		{"token scoped to another project", tokenError(service.ErrAuthTokenProjectMismatch), http.StatusForbidden, "403"},
 		{"user is not a project member", tokenError(service.ErrAuthTokenNotProjectMember), http.StatusForbidden, "403"},
+		{"member who is not the cluster's own credential", tokenError(service.ErrAuthTokenNotClusterCredential), http.StatusForbidden, "403"},
 		{"wrapped by a caller", fmt.Errorf("list clusters: %w", tokenError(service.ErrAuthTokenNotProjectMember)), http.StatusForbidden, "403"},
 		{"any other failure keeps the handler status", errors.New("record not found"), http.StatusNotFound, "500"},
 	} {

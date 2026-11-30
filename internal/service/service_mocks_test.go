@@ -1003,6 +1003,20 @@ func (mr *MockIIdentityServiceMockRecorder) CheckAuthToken(ctx, authToken, proje
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CheckAuthToken", reflect.TypeOf((*MockIIdentityService)(nil).CheckAuthToken), ctx, authToken, projectID)
 }
 
+// CheckClusterCredentialToken mocks base method.
+func (m *MockIIdentityService) CheckClusterCredentialToken(ctx context.Context, authToken, projectID, applicationCredentialID string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CheckClusterCredentialToken", ctx, authToken, projectID, applicationCredentialID)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// CheckClusterCredentialToken indicates an expected call of CheckClusterCredentialToken.
+func (mr *MockIIdentityServiceMockRecorder) CheckClusterCredentialToken(ctx, authToken, projectID, applicationCredentialID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CheckClusterCredentialToken", reflect.TypeOf((*MockIIdentityService)(nil).CheckClusterCredentialToken), ctx, authToken, projectID, applicationCredentialID)
+}
+
 // CreateApplicationCredential mocks base method.
 func (m *MockIIdentityService) CreateApplicationCredential(ctx context.Context, clusterUUID, authToken string) (resource.CreateApplicationCredentialResponse, error) {
 	m.ctrl.T.Helper()
