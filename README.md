@@ -354,7 +354,7 @@ Air rebuilds `cmd/api` only. Keep a worker running with `go run ./cmd/worker`.
 
 ### Docker
 
-The API image listens on port 80. The worker image has no published port. Both need the config file, MySQL, and RabbitMQ. The worker also needs `scripts/rke2-init-sh.tpl`, which the image already contains.
+The API image listens on port 80. The worker image has no published port. Both need the config file, MySQL, and RabbitMQ. The worker also needs `scripts/rke2-init-sh.tpl`, which the image already contains. Both images are built `FROM scratch`: each holds its binary, the locale files, the bootstrap template and a CA bundle, with no shell or other program, so `docker exec` has nothing to run there.
 
 ```sh
 docker build -t vke-api -f Dockerfile .
@@ -443,8 +443,9 @@ Node user-data is rendered from `scripts/rke2-init-sh.tpl`. Changing agent flags
 
 The separate `VKE Security` workflow runs `govulncheck` v1.9.0 with Go 1.26.11
 and fails on reachable known vulnerabilities. It retains the text report for 14 days,
-including failed runs. The scan covers Go dependencies and the standard library;
-container OS packages are outside its scope.
+including failed runs. The scan covers Go dependencies and the standard library.
+The release images are built from scratch and contain no OS packages; their CA
+bundle comes from the Go build image.
 
 The `RabbitMQ integration` job uses a disposable RabbitMQ broker to verify JSON
 publishing, consumption, acknowledgements, redelivery, and delayed retries. To run

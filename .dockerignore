@@ -1,0 +1,22 @@
+# The build context is an allow list. Everything is left out unless a rule below brings it back, so a file
+# that exists only in someone's checkout (a config with real credentials, a kubeconfig, a database dump)
+# never reaches a build stage or the builder's cache. A new top-level directory or file that the binaries
+# need has to be added here; the build fails without it.
+*
+
+# What the two images are built from.
+!go.mod
+!go.sum
+!*.go
+!cmd
+!config
+!internal
+!pkg
+!locale
+!scripts/rke2-init-sh.tpl
+
+# Left out wherever they sit, also inside the directories above.
+**/config-*.json
+**/.env*
+**/*.pem
+**/*.key
