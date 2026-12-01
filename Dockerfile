@@ -13,7 +13,6 @@ FROM scratch AS build-release-stage
 
 WORKDIR /
 
-COPY --from=build-stage /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build-stage /app/vke-application /vke-application
 COPY --from=build-stage /app/locale /locale
 COPY --from=build-stage /app/scripts/rke2-init-sh.tpl  /scripts/rke2-init-sh.tpl
