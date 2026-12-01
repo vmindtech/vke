@@ -28,6 +28,9 @@ func NewClusterRepository(mysqlInstance mysqldb.IMysqlInstance) *ClusterReposito
 	}
 }
 
+// Lookups in this package name their column instead of passing a struct to Where: gorm drops zero-valued
+// struct fields, so an empty ID would lose its condition and match the first row of any project.
+
 func (c *ClusterRepository) GetClusterByUUID(ctx context.Context, uuid string) (*model.Cluster, error) {
 	var cluster model.Cluster
 
@@ -35,7 +38,7 @@ func (c *ClusterRepository) GetClusterByUUID(ctx context.Context, uuid string) (
 		Database().
 		Debug().
 		WithContext(ctx).
-		Where(&model.Cluster{ClusterUUID: uuid}).
+		Where("cluster_uuid = ?", uuid).
 		First(&cluster).
 		Error
 
@@ -52,7 +55,7 @@ func (c *ClusterRepository) GetClustersByProjectId(ctx context.Context, projectI
 		Database().
 		Debug().
 		WithContext(ctx).
-		Where(&model.Cluster{ClusterProjectUUID: projectId}).
+		Where("cluster_project_uuid = ?", projectId).
 		Not(&model.Cluster{ClusterStatus: "Deleted"}).
 		Find(&clusters).
 		Error

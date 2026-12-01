@@ -133,6 +133,7 @@ func TestGetClustersByProjectId_RepositoryError(t *testing.T) {
 	svc, m := newClusterServiceForTest(t)
 
 	boom := errors.New("db down")
+	m.identity.EXPECT().CheckAuthToken(gomock.Any(), "tok", "proj-1").Return(nil)
 	m.clusters.EXPECT().GetClustersByProjectId(gomock.Any(), "proj-1").Return(nil, boom)
 
 	_, err := svc.GetClustersByProjectId(context.Background(), "tok", "proj-1")
@@ -142,8 +143,8 @@ func TestGetClustersByProjectId_RepositoryError(t *testing.T) {
 func TestGetClustersByProjectId_NilResultReturnsEmptyWithoutError(t *testing.T) {
 	svc, m := newClusterServiceForTest(t)
 
-	// KNOWN BUG: nil cluster list short-circuits BEFORE the auth check with a
-	// nil error, so an unauthorized caller can probe which project IDs exist.
+	// Only for a member: this path used to return before the token was checked at all.
+	m.identity.EXPECT().CheckAuthToken(gomock.Any(), "tok", "proj-1").Return(nil)
 	m.clusters.EXPECT().GetClustersByProjectId(gomock.Any(), "proj-1").Return(nil, nil)
 
 	got, err := svc.GetClustersByProjectId(context.Background(), "tok", "proj-1")
@@ -151,14 +152,16 @@ func TestGetClustersByProjectId_NilResultReturnsEmptyWithoutError(t *testing.T) 
 	assert.Empty(t, got)
 }
 
+// The token is checked before the project's clusters are read, on every path: a rejected caller learns
+// nothing about the project, whether it has clusters, none, or does not exist.
 func TestGetClustersByProjectId_AuthFailure(t *testing.T) {
 	svc, m := newClusterServiceForTest(t)
 
-	m.clusters.EXPECT().GetClustersByProjectId(gomock.Any(), "proj-1").
-		Return([]model.Cluster{*readTestCluster()}, nil)
 	boom := errors.New("keystone 401")
 	m.identity.EXPECT().CheckAuthToken(gomock.Any(), "tok", "proj-1").Return(boom)
+	// no GetClustersByProjectId expectation: the repository is not reached
 
-	_, err := svc.GetClustersByProjectId(context.Background(), "tok", "proj-1")
+	got, err := svc.GetClustersByProjectId(context.Background(), "tok", "proj-1")
 	require.ErrorIs(t, err, boom)
+	assert.Empty(t, got)
 }

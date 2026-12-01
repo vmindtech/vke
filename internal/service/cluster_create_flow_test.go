@@ -33,11 +33,53 @@ func flowCluster(t *testing.T, createState string) *model.Cluster {
 	require.NoError(t, err)
 	return &model.Cluster{
 		ClusterUUID:                    "cid-1",
+		ClusterProjectUUID:             "p1",
 		ClusterStatus:                  CreatingClusterStatus,
 		CreateState:                    createState,
 		CreateRequest:                  flowCreateRequestJSON,
 		ApplicationCredentialID:        "ac-1",
 		ApplicationCredentialSecretEnc: secretEnc,
+	}
+}
+
+// expectClusterCredentialToken covers how RunCreateCluster gets its token: it signs in with the cluster's
+// application credential, then checks that token against the cluster's project like any caller's token.
+func expectClusterCredentialToken(m *clusterServiceMocks) {
+	m.identity.EXPECT().AuthenticateWithApplicationCredential(gomock.Any(), "ac-1", "app-secret").Return("tok", nil)
+	m.identity.EXPECT().CheckAuthToken(gomock.Any(), "tok", "p1").Return(nil)
+}
+
+// The cluster's credential is what every create step acts with. One that is not a member of the cluster's
+// project (a row created by an admin token before membership was checked, or a tampered row) must stop the
+// job before the first OpenStack call, not provision into whatever project the credential belongs to.
+func TestRunCreateCluster_CredentialOfAnotherProjectProvisionsNothing(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		err  error
+	}{
+		{"credential scoped to another project", rejectToken(ErrAuthTokenProjectMismatch, "test")},
+		{"credential without the member role", rejectToken(ErrAuthTokenNotProjectMember, "test")},
+		{"identity service unavailable", errors.New("keystone 503")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			svc, m := newClusterServiceForTest(t)
+			testutil.SetConfig(t, map[string]any{"VKE_ENCRYPTION_KEY": flowEncKey})
+
+			m.clusters.EXPECT().GetClusterByUUID(gomock.Any(), "cid-1").
+				Return(flowCluster(t, constants.CreateStateLoadBalancer), nil)
+			m.identity.EXPECT().AuthenticateWithApplicationCredential(gomock.Any(), "ac-1", "app-secret").Return("tok", nil)
+			m.identity.EXPECT().CheckAuthToken(gomock.Any(), "tok", "p1").Return(tt.err)
+			// no resources / load balancer / network expectation: no create step may run
+			m.clusters.EXPECT().UpdateCluster(gomock.Any(), &model.Cluster{
+				ClusterUUID:   "cid-1",
+				ClusterStatus: ErrorClusterStatus,
+			}).Return(nil)
+			logged := expectClusterErrorLogged(m)
+
+			err := svc.RunCreateCluster(context.Background(), "cid-1")
+			require.ErrorIs(t, err, tt.err)
+			waitClusterErrorLogged(t, logged)
+		})
 	}
 }
 
@@ -91,8 +133,7 @@ func TestRunCreateCluster_AdvancesFromInitial(t *testing.T) {
 	m.clusters.EXPECT().GetClusterByUUID(gomock.Any(), "cid-1").
 		Return(&model.Cluster{ClusterUUID: "cid-1", ClusterStatus: DeletingClusterStatus}, nil)
 
-	m.identity.EXPECT().AuthenticateWithApplicationCredential(gomock.Any(), "ac-1", "app-secret").
-		Return("tok", nil)
+	expectClusterCredentialToken(m)
 	m.nodeGroupsRepo.EXPECT().GetNodeGroupsByClusterUUID(gomock.Any(), "cid-1", "", "").
 		Return(nil, nil).AnyTimes()
 	m.clusters.EXPECT().UpdateCluster(gomock.Any(), &model.Cluster{
@@ -109,8 +150,7 @@ func TestRunCreateCluster_StepErrorDoesNotAdvanceState(t *testing.T) {
 
 	lbState := flowCluster(t, constants.CreateStateLoadBalancer)
 	m.clusters.EXPECT().GetClusterByUUID(gomock.Any(), "cid-1").Return(lbState, nil).Times(2)
-	m.identity.EXPECT().AuthenticateWithApplicationCredential(gomock.Any(), "ac-1", "app-secret").
-		Return("tok", nil)
+	expectClusterCredentialToken(m)
 	m.nodeGroupsRepo.EXPECT().GetNodeGroupsByClusterUUID(gomock.Any(), "cid-1", "", "").
 		Return(nil, nil).AnyTimes()
 
@@ -138,8 +178,7 @@ func TestRunCreateCluster_KubeconfigTimeout(t *testing.T) {
 
 	kcState := flowCluster(t, constants.CreateStateKubeconfig)
 	m.clusters.EXPECT().GetClusterByUUID(gomock.Any(), "cid-1").Return(kcState, nil).Times(2)
-	m.identity.EXPECT().AuthenticateWithApplicationCredential(gomock.Any(), "ac-1", "app-secret").
-		Return("tok", nil)
+	expectClusterCredentialToken(m)
 	m.nodeGroupsRepo.EXPECT().GetNodeGroupsByClusterUUID(gomock.Any(), "cid-1", "", "").
 		Return(nil, nil).AnyTimes()
 	m.kubeconfig.EXPECT().GetKubeconfigByUUID(gomock.Any(), "cid-1").

@@ -30,7 +30,7 @@ func (k *KubeconfigRepository) GetKubeconfigByUUID(ctx context.Context, clusterU
 	err := k.mysqlInstance.
 		Database().
 		WithContext(ctx).
-		Where(&model.Kubeconfigs{ClusterUUID: clusterUUID}).
+		Where("cluster_uuid = ?", clusterUUID).
 		First(&kubeconfig).
 		Error
 

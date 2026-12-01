@@ -65,6 +65,8 @@ func loadBalancerOpenStackName(clusterUUID string) string {
 }
 
 type IClusterService interface {
+	// AuthorizeProject reports whether the token's user is a member of the project (IIdentityService.CheckAuthToken).
+	AuthorizeProject(ctx context.Context, authToken, projectID string) error
 	InitCreateCluster(ctx context.Context, authToken string, req *request.CreateClusterRequest, clusterUUID string) error
 	RunCreateCluster(ctx context.Context, clusterUUID string) error
 	GetCluster(ctx context.Context, authToken, clusterID string) (resource.GetClusterResponse, error)
@@ -103,6 +105,10 @@ func NewClusterService(l *logrus.Logger, cf ICloudflareService, lbc ILoadbalance
 	}
 }
 
+func (c *clusterService) AuthorizeProject(ctx context.Context, authToken, projectID string) error {
+	return c.identityService.CheckAuthToken(ctx, strings.Clone(authToken), projectID)
+}
+
 func (c *clusterService) InitCreateCluster(ctx context.Context, authToken string, req *request.CreateClusterRequest, clusterUUID string) error {
 	if req == nil {
 		return fmt.Errorf("nil create cluster request")
@@ -126,6 +132,12 @@ func (c *clusterService) InitCreateCluster(ctx context.Context, authToken string
 		return fmt.Errorf("load cluster %s: %w", clusterUUID, err)
 	}
 
+	// Before the name check: whether a cluster name exists in a project is only a member's business.
+	token := strings.Clone(authToken)
+	if err := c.identityService.CheckAuthToken(ctx, token, req.ProjectID); err != nil {
+		return err
+	}
+
 	nameExists, err := c.repository.Cluster().ClusterNameExists(ctx, req.ProjectID, req.ClusterName)
 	if err != nil {
 		return fmt.Errorf("check cluster name uniqueness: %w", err)
@@ -138,11 +150,6 @@ func (c *clusterService) InitCreateCluster(ctx context.Context, authToken string
 
 	if strings.TrimSpace(req.WorkerInstanceFlavorUUID) == "" || strings.TrimSpace(req.MasterInstanceFlavorUUID) == "" {
 		return fmt.Errorf("workerInstanceFlavorUUID and masterInstanceFlavorUUID are required (got worker=%q master=%q)", req.WorkerInstanceFlavorUUID, req.MasterInstanceFlavorUUID)
-	}
-
-	token := strings.Clone(authToken)
-	if err := c.identityService.CheckAuthToken(ctx, token, req.ProjectID); err != nil {
-		return err
 	}
 
 	subnetIdsJSON, err := json.Marshal(req.SubnetIDs)
@@ -247,6 +254,14 @@ func (c *clusterService) RunCreateCluster(ctx context.Context, clusterUUID strin
 	}
 	token, err := c.identityService.AuthenticateWithApplicationCredential(ctx, cluster.ApplicationCredentialID, appSecret)
 	if err != nil {
+		c.logClusterErrorWithDetails(ctx, clusterUUID, constants.ErrAuthTokenCheckFailed, "cluster_creation", err.Error())
+		_ = c.repository.Cluster().UpdateCluster(ctx, &model.Cluster{ClusterUUID: clusterUUID, ClusterStatus: ErrorClusterStatus})
+		return err
+	}
+	// Every step below builds with this token, so it gets the same check as a caller's: scoped to the
+	// cluster's own project and a member of it. A credential that belongs to another project (rows created
+	// before tokens were checked for membership) must never provision into that project under this cluster.
+	if err := c.identityService.CheckAuthToken(ctx, strings.Clone(token), cluster.ClusterProjectUUID); err != nil {
 		c.logClusterErrorWithDetails(ctx, clusterUUID, constants.ErrAuthTokenCheckFailed, "cluster_creation", err.Error())
 		_ = c.repository.Cluster().UpdateCluster(ctx, &model.Cluster{ClusterUUID: clusterUUID, ClusterStatus: ErrorClusterStatus})
 		return err
@@ -2501,6 +2516,16 @@ func (c *clusterService) GetClusterDetails(ctx context.Context, authToken, clust
 func (c *clusterService) GetClustersByProjectId(ctx context.Context, authToken, projectID string) ([]resource.GetClusterResponse, error) {
 	token := strings.Clone(authToken)
 
+	// Before anything of the project is read, and on every path below: a rejected caller must not learn
+	// whether the project has clusters, has none, or does not exist.
+	err := c.identityService.CheckAuthToken(ctx, token, projectID)
+	if err != nil {
+		c.logger.WithError(err).WithFields(logrus.Fields{
+			"projectID": projectID,
+		}).Error("failed to check auth token")
+		return []resource.GetClusterResponse{}, err
+	}
+
 	clusters, err := c.repository.Cluster().GetClustersByProjectId(ctx, projectID)
 	if err != nil {
 		c.logger.WithError(err).WithFields(logrus.Fields{
@@ -2514,14 +2539,6 @@ func (c *clusterService) GetClustersByProjectId(ctx context.Context, authToken, 
 			"projectID": projectID,
 		}).Error("failed to get cluster")
 		return []resource.GetClusterResponse{}, nil
-	}
-
-	err = c.identityService.CheckAuthToken(ctx, token, projectID)
-	if err != nil {
-		c.logger.WithError(err).WithFields(logrus.Fields{
-			"projectID": projectID,
-		}).Error("failed to check auth token")
-		return []resource.GetClusterResponse{}, err
 	}
 
 	var clustersResp []resource.GetClusterResponse

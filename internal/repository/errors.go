@@ -37,7 +37,7 @@ func (e *ErrorRepository) GetErrorsByClusterUUID(ctx context.Context, clusterUUI
 		Database().
 		Debug().
 		WithContext(ctx).
-		Where(&model.Error{ClusterUUID: clusterUUID}).
+		Where("cluster_uuid = ?", clusterUUID).
 		Order("created_at DESC").
 		Find(&errors).
 		Error

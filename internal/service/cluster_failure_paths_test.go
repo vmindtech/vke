@@ -26,13 +26,13 @@ func TestInitCreateCluster_DependencyFailures(t *testing.T) {
 			computesConfig(t)
 			boom := errors.New("dependency unavailable")
 			m.clusters.EXPECT().GetClusterByUUID(gomock.Any(), "cid-1").Return(nil, nil)
+			m.identity.EXPECT().CheckAuthToken(gomock.Any(), "tok", "p1").Return(nil)
 			var nameErr error
 			if stage == "name lookup" {
 				nameErr = boom
 			}
 			m.clusters.EXPECT().ClusterNameExists(gomock.Any(), "p1", "demo").Return(false, nameErr)
 			if nameErr == nil {
-				m.identity.EXPECT().CheckAuthToken(gomock.Any(), "tok", "p1").Return(nil)
 				var createErr error
 				if stage == "credential create" {
 					createErr = boom

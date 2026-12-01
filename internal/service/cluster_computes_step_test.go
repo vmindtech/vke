@@ -36,6 +36,7 @@ func computesCluster(t *testing.T) *model.Cluster {
 	require.NoError(t, err)
 	return &model.Cluster{
 		ClusterUUID:                    "cid-1",
+		ClusterProjectUUID:             "p1",
 		ClusterName:                    "demo",
 		ClusterEndpoint:                "hash.vke.example.com",
 		ClusterRegisterToken:           "reg-token",

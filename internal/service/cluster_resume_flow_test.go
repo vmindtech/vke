@@ -28,7 +28,7 @@ func TestRunCreateCluster_ResumesThroughCompletion(t *testing.T) {
 	stored.ClusterStatus, stored.CreateState, stored.CreateRequest = CreatingClusterStatus, constants.CreateStateServerGroups, flowCreateRequestJSON
 	stored.ClusterCloudflareRecordID = "dns-1"
 	m.clusters.EXPECT().GetClusterByUUID(gomock.Any(), "cid-1").DoAndReturn(func(context.Context, string) (*model.Cluster, error) { copy := *stored; return &copy, nil }).Times(7)
-	m.identity.EXPECT().AuthenticateWithApplicationCredential(gomock.Any(), "ac-1", "app-secret").Return("tok", nil)
+	expectClusterCredentialToken(m)
 	groups := []model.NodeGroups{{NodeGroupsType: NodeGroupMasterType, NodeGroupUUID: "srvgrp-m"}, {NodeGroupsType: NodeGroupWorkerType, NodeGroupUUID: "srvgrp-w"}}
 	m.nodeGroupsRepo.EXPECT().GetNodeGroupsByClusterUUID(gomock.Any(), "cid-1", "", "").Return(groups, nil).Times(9)
 	m.network.EXPECT().GetNetworkID(gomock.Any(), "tok", "sub-1").Return(resource.GetNetworkIdResponse{Subnet: resource.NetworkIdSubnet{NetworkID: "net-1"}}, nil)
@@ -73,7 +73,7 @@ func TestRunCreateCluster_ReportsFailedStepWithoutAdvancing(t *testing.T) {
 			cluster.ClusterEndpoint = "hash.vke.example.com"
 			cluster.CreateRequest = []byte(strings.ReplaceAll(string(flowCreateRequestJSON), `"private"`, `"public"`))
 			m.clusters.EXPECT().GetClusterByUUID(gomock.Any(), "cid-1").Return(cluster, nil).Times(2)
-			m.identity.EXPECT().AuthenticateWithApplicationCredential(gomock.Any(), "ac-1", "app-secret").Return("tok", nil)
+			expectClusterCredentialToken(m)
 			m.nodeGroupsRepo.EXPECT().GetNodeGroupsByClusterUUID(gomock.Any(), "cid-1", "", "").Return(nil, nil)
 			boom := errors.New("dependency unavailable")
 			if tc.kind != "" {

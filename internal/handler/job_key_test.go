@@ -22,13 +22,16 @@ import (
 func TestCreateCluster_RejectsIdempotencyKeyHeldByAnotherJobType(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	appService := mocks.NewMockIAppService(ctrl)
+	clusterService := mocks.NewMockIClusterService(ctrl)
 	repo := repomocks.NewMockIRepository(ctrl)
 	jobs := repomocks.NewMockIJobsRepository(ctrl)
+	appService.EXPECT().Cluster().Return(clusterService).AnyTimes()
 	appService.EXPECT().Repository().Return(repo).AnyTimes()
 	repo.EXPECT().Jobs().Return(jobs).AnyTimes()
 
+	clusterService.EXPECT().AuthorizeProject(gomock.Any(), "tok", "p1").Return(nil)
 	jobs.EXPECT().GetJobByIdempotencyKey(gomock.Any(), "delete_cluster:cid-1").Return(&model.Job{
-		JobUUID: "delete-job", JobType: "CLUSTER_DELETE", ClusterUUID: "cid-1",
+		JobUUID: "delete-job", JobType: "CLUSTER_DELETE", ClusterUUID: "cid-1", ProjectUUID: "p1",
 	}, nil)
 	// no RetireIdempotencyKey / CreateJob / InitCreateCluster expectation: nothing may be touched
 

@@ -30,20 +30,22 @@ func NewNodeGroupsRepository(mysqlInstance mysqldb.IMysqlInstance) *NodeGroupsRe
 func (n *NodeGroupsRepository) GetNodeGroupsByClusterUUID(ctx context.Context, uuid, nodeType, nodeGroupStatus string) ([]model.NodeGroups, error) {
 	var nodeGroups []model.NodeGroups
 
-	queryModel := &model.NodeGroups{ClusterUUID: uuid}
+	// The cluster is always a condition, even when empty (a struct condition would drop it and return the
+	// node groups of every cluster); status and type are optional filters.
+	query := n.mysqlInstance.
+		Database().
+		WithContext(ctx).
+		Where("cluster_uuid = ?", uuid)
 
 	if nodeGroupStatus != "" {
-		queryModel.NodeGroupsStatus = nodeGroupStatus
+		query = query.Where("node_groups_status = ?", nodeGroupStatus)
 	}
 
 	if nodeType != "" {
-		queryModel.NodeGroupsType = nodeType
+		query = query.Where("node_groups_type = ?", nodeType)
 	}
 
-	err := n.mysqlInstance.
-		Database().
-		WithContext(ctx).
-		Where(queryModel).
+	err := query.
 		Find(&nodeGroups).
 		Error
 
@@ -77,7 +79,7 @@ func (n *NodeGroupsRepository) GetNodeGroupByUUID(ctx context.Context, uuid stri
 	err := n.mysqlInstance.
 		Database().
 		WithContext(ctx).
-		Where(&model.NodeGroups{NodeGroupUUID: uuid}).
+		Where("node_group_uuid = ?", uuid).
 		First(&nodeGroup).
 		Error
 
@@ -96,7 +98,7 @@ func (c *NodeGroupsRepository) GetClusterProjectUUIDByNodeGroupUUID(ctx context.
 	err := c.mysqlInstance.
 		Database().
 		WithContext(ctx).
-		Where(&model.NodeGroups{NodeGroupUUID: nodeGroupUUID}).
+		Where("node_group_uuid = ?", nodeGroupUUID).
 		First(&nodeGroup).
 		Error
 

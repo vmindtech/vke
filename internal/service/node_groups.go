@@ -32,6 +32,26 @@ func ensureNodeGroupInCluster(ng *model.NodeGroups, clusterUUID string) error {
 	return nil
 }
 
+// ErrNodeNotFound is returned when the instance is not a member of the node group, whether it does not exist
+// or lives elsewhere in the project. Like ErrNodeGroupNotFound, the cases are indistinguishable on purpose.
+var ErrNodeNotFound = errors.New(constants.ErrNodeNotFound)
+
+// nodeGroupMember returns the server group's own spelling of instanceID when it is one of its members.
+// The token proves membership of the project, and a project holds more than this node group: the other
+// groups of the cluster (masters included), other clusters, and servers VKE never created.
+func nodeGroupMember(members []string, instanceID string) (string, bool) {
+	instanceID = strings.TrimSpace(instanceID)
+	if instanceID == "" {
+		return "", false
+	}
+	for _, member := range members {
+		if strings.EqualFold(member, instanceID) {
+			return member, true
+		}
+	}
+	return "", false
+}
+
 func labelsTaintsFromNodeGroupModel(ng model.NodeGroups) (labels []string, taints []string) {
 	if len(ng.NodeGroupLabels) > 0 {
 		_ = json.Unmarshal(ng.NodeGroupLabels, &labels)
@@ -45,6 +65,9 @@ func labelsTaintsFromNodeGroupModel(ng model.NodeGroups) (labels []string, taint
 type INodeGroupsService interface {
 	GetNodeGroups(ctx context.Context, authToken, clusterID, nodeGroupID string) ([]resource.NodeGroup, error)
 	GetNodeGroupsByClusterUUID(ctx context.Context, clusterUUID string) ([]resource.NodeGroup, error)
+	// GetNodes lists the instances of a node group after authorizing the caller for clusterID and checking
+	// that the node group belongs to that cluster.
+	GetNodes(ctx context.Context, authToken, clusterID, nodeGroupID string) ([]resource.Servers, error)
 	UpdateNodeGroups(ctx context.Context, authToken, clusterID, nodeGroupID string, req request.UpdateNodeGroupRequest) (resource.UpdateNodeGroupResponse, error)
 	AddNode(ctx context.Context, authToken string, clusterUUID, nodeGroupUUID string) (resource.AddNodeResponse, error)
 	DeleteNode(ctx context.Context, authToken, clusterID, nodeGroupID, id string) (resource.DeleteNodeResponse, error)
@@ -186,6 +209,43 @@ func (nodg *nodeGroupsService) GetNodeGroupsByClusterUUID(ctx context.Context, c
 	}
 
 	return resp, nil
+}
+
+func (nodg *nodeGroupsService) GetNodes(ctx context.Context, authToken, clusterID, nodeGroupID string) ([]resource.Servers, error) {
+	token := strings.Clone(authToken)
+
+	cluster, err := nodg.repository.Cluster().GetClusterByUUID(ctx, clusterID)
+	if err != nil {
+		nodg.logger.WithFields(logrus.Fields{
+			"clusterID": clusterID,
+		}).WithError(err).Error("failed to get cluster by uuid")
+		return nil, err
+	}
+	if cluster == nil {
+		nodg.logger.WithFields(logrus.Fields{
+			"clusterID": clusterID,
+		}).Error("failed to get cluster")
+		return nil, fmt.Errorf("failed to get cluster")
+	}
+
+	err = nodg.identityService.CheckAuthToken(ctx, token, cluster.ClusterProjectUUID)
+	if err != nil {
+		nodg.logger.WithError(err).Error("failed to check auth token")
+		return nil, err
+	}
+
+	nodeGroup, err := nodg.repository.NodeGroups().GetNodeGroupByUUID(ctx, nodeGroupID)
+	if err != nil {
+		nodg.logger.WithFields(logrus.Fields{
+			"nodeGroupID": nodeGroupID,
+		}).WithError(err).Error("failed to get node group by uuid")
+		return nil, err
+	}
+	if err := ensureNodeGroupInCluster(nodeGroup, cluster.ClusterUUID); err != nil {
+		return nil, err
+	}
+
+	return nodg.computeService.GetInstances(ctx, token, nodeGroup.NodeGroupUUID)
 }
 
 func (nodg *nodeGroupsService) AddNode(ctx context.Context, authToken string, clusterUUID, nodeGroupUUD string) (resource.AddNodeResponse, error) {
@@ -451,13 +511,27 @@ func (nodg *nodeGroupsService) DeleteNode(ctx context.Context, authToken string,
 		return resource.DeleteNodeResponse{}, err
 	}
 
-	computeCount, err := nodg.computeService.GetCountOfServerFromServerGroup(ctx, token, ng.NodeGroupUUID, cluster.ClusterProjectUUID)
+	serverGroup, err := nodg.computeService.GetServerGroup(ctx, token, ng.NodeGroupUUID)
 	if err != nil {
 		nodg.logger.WithFields(logrus.Fields{
 			"nodeGroupUUID": ng.NodeGroupUUID,
-		}).WithError(err).Error("failed to get count of server from server group")
+		}).WithError(err).Error("failed to get server group of node group")
 		return resource.DeleteNodeResponse{}, err
 	}
+	// The instance ID comes straight from the URL. Without this the call would delete any server the token
+	// can reach in the project, and the min-size guard below would count a group the server is not in.
+	memberID, isMember := nodeGroupMember(serverGroup.ServerGroup.Members, id)
+	if !isMember {
+		nodg.logger.WithFields(logrus.Fields{
+			"clusterUUID":   cluster.ClusterUUID,
+			"nodeGroupUUID": ng.NodeGroupUUID,
+			"instanceUUID":  id,
+		}).Warn("refusing to delete an instance that is not a member of the node group")
+		return resource.DeleteNodeResponse{}, ErrNodeNotFound
+	}
+	id = memberID
+
+	computeCount := len(serverGroup.ServerGroup.Members)
 	if computeCount <= ng.NodeGroupMinSize {
 		nodg.logger.WithFields(logrus.Fields{
 			"nodeGroupUUID": ng.NodeGroupUUID,
@@ -531,6 +605,11 @@ func (nodg *nodeGroupsService) UpdateNodeGroups(ctx context.Context, authToken, 
 	}
 	if err := ensureNodeGroupInCluster(getCurrentStateOfNodeGroup, clusterProjectUUID.ClusterUUID); err != nil {
 		return resource.UpdateNodeGroupResponse{}, err
+	}
+	// Both are dereferenced below. Checked only after authorization, so a rejected token gets the same
+	// answer whatever it sends.
+	if req.MinNodes == nil || req.MaxNodes == nil {
+		return resource.UpdateNodeGroupResponse{}, fmt.Errorf("minNodes and maxNodes are required")
 	}
 
 	err = nodg.repository.NodeGroups().UpdateNodeGroups(ctx, &model.NodeGroups{

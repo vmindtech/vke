@@ -33,7 +33,7 @@ func TestRunCreateCluster_PreambleAndRefreshFailures(t *testing.T) {
 			}
 			m.clusters.EXPECT().GetClusterByUUID(gomock.Any(), "cid-1").Return(cluster, lookupErr)
 			if stage != "initial lookup" && stage != "key" && stage != "decrypt" {
-				m.identity.EXPECT().AuthenticateWithApplicationCredential(gomock.Any(), "ac-1", "app-secret").Return("tok", nil)
+				expectClusterCredentialToken(m)
 				refreshed := *cluster
 				var refreshErr error
 				if stage == "refresh" {
@@ -93,7 +93,7 @@ func TestRunCreateCluster_AdvancesInfrastructureSteps(t *testing.T) {
 			cluster.ClusterLoadbalancerUUID, cluster.ClusterSharedSecurityGroup = "lb-1", "sg-s"
 			cluster.CreateRequest = []byte(`{"clusterName":"demo","clusterApiAccess":"private","subnetIds":["sub-1"],"allowedCIDRs":["192.0.2.0/24"]}`)
 			m.clusters.EXPECT().GetClusterByUUID(gomock.Any(), "cid-1").Return(cluster, nil).Times(2)
-			m.identity.EXPECT().AuthenticateWithApplicationCredential(gomock.Any(), "ac-1", "app-secret").Return("tok", nil)
+			expectClusterCredentialToken(m)
 			m.nodeGroupsRepo.EXPECT().GetNodeGroupsByClusterUUID(gomock.Any(), "cid-1", "", "").Return(nil, nil)
 			if tc.state == constants.CreateStateLoadBalancer {
 				expectResourceRows(m, "load_balancer", "lb-1")

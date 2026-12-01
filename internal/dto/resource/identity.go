@@ -22,10 +22,19 @@ type GetTokenDetailsResponse struct {
 	Token Token
 }
 
+// Token is the part of Keystone's token validation answer VKE authorizes on. Project is empty for
+// unscoped, domain-scoped and system-scoped tokens; Roles are the user's roles in that scope.
 type Token struct {
-	User User `json:"user"`
+	User    User        `json:"user"`
+	Project Project     `json:"project"`
+	Roles   []TokenRole `json:"roles"`
 }
 
 type User struct {
 	ID string `json:"id"`
+}
+
+type TokenRole struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
 }

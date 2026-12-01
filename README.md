@@ -237,7 +237,7 @@ VKE reads `config-${golang_env}.json` from the working directory. Set `GO_VAULT_
 | `PUBLIC_NETWORK_ID` | External network for API and Service floating IPs. |
 | `IMAGE_REF` | Glance image used for every node. |
 | `CLOUDFLARE_AUTH_TOKEN`, `CLOUDFLARE_ZONE_ID`, `CLOUDFLARE_DOMAIN` | DNS name of the cluster API. |
-| `OPENSTACK_LOADBALANCER_ADMIN_ROLE`, `OPENSTACK_USER_OR_MEMBER_ROLE` | Roles placed on the per-cluster application credential. |
+| `OPENSTACK_LOADBALANCER_ADMIN_ROLE`, `OPENSTACK_USER_OR_MEMBER_ROLE` | Roles placed on the per-cluster application credential. `OPENSTACK_USER_OR_MEMBER_ROLE` is also the role every API caller must hold in the cluster's project; it is required, and the API refuses all tokens while it is unset. |
 | `VKE_AGENT_VERSION`, `CLUSTER_AGENT_VERSION` | [vke-agent](https://github.com/vmindtech/vke-agent) and the cluster agent installed by the bootstrap script. |
 | `CLOUD_PROVIDER_VKE_VERSION` | [cloud-provider-vke](https://github.com/vmindtech/cloud-provider-vke), the in-cluster Octavia and Cinder provider. |
 | `CLUSTER_AUTOSCALER_VERSION` | [autoscaler-vke](https://github.com/vmindtech/autoscaler-vke), the in-cluster node autoscaler. |
@@ -281,6 +281,15 @@ Release images are published as `vmindtech/vke-application` on Docker Hub. There
 ## API
 
 All cluster routes are under `/api/v1`. Send the OpenStack token in the `X-Auth-Token` header. Successful bodies use `{ "data": ... }`. Failures use `{ "error": { "code", "message", "cluster_uuid", "project_uuid" } }`.
+
+Every cluster, kubeconfig and node group route requires a token of a project member. On each call VKE asks Keystone to validate the token and accepts it only if it is scoped to the project that owns the cluster (for create and list, the project named in the request) and carries the role set in `OPENSTACK_USER_OR_MEMBER_ROLE` for that project. Tokens of cloud administrators scoped to another project, domain-scoped, system-scoped and unscoped tokens, and read-only project users are refused. This applies to application credential tokens as well, including the per-cluster credential the in-cluster components use.
+
+| Status | Meaning |
+| --- | --- |
+| `401` | No token was sent, or Keystone does not accept it (invalid, expired, or revoked). |
+| `403` | The token is valid but not scoped to the cluster's project, or its user lacks the member role there. |
+
+A node group or node ID that does not belong to the cluster in the URL is refused, as is deleting an instance that is not a member of the named node group.
 
 | Method | Path | Action |
 | --- | --- | --- |
