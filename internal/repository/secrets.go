@@ -23,9 +23,9 @@ type ISecretsRepository interface {
 	// PutBootstrapToken stores a node bootstrap token row. A cluster can have several at once, one per
 	// node that is starting.
 	PutBootstrapToken(ctx context.Context, token *model.NodeBootstrapToken) error
-	// GetBootstrapToken returns the cluster's unexpired bootstrap token with this hash, or
-	// gorm.ErrRecordNotFound.
-	GetBootstrapToken(ctx context.Context, clusterUUID, tokenHash string) (*model.NodeBootstrapToken, error)
+	// GetBootstrapTokenByHash returns the unexpired bootstrap token with this hash, or
+	// gorm.ErrRecordNotFound. The hash is all a node presents: the row says which cluster it is for.
+	GetBootstrapTokenByHash(ctx context.Context, tokenHash string) (*model.NodeBootstrapToken, error)
 	// ConsumeBootstrapToken deletes the token and reports whether this call was the one that removed it.
 	// False means it was already used or reaped: the caller must hand out nothing.
 	ConsumeBootstrapToken(ctx context.Context, id int64) (bool, error)
@@ -90,10 +90,10 @@ func (s *SecretsRepository) PutBootstrapToken(ctx context.Context, token *model.
 	return s.mysqlInstance.Database().WithContext(ctx).Create(token).Error
 }
 
-func (s *SecretsRepository) GetBootstrapToken(ctx context.Context, clusterUUID, tokenHash string) (*model.NodeBootstrapToken, error) {
+func (s *SecretsRepository) GetBootstrapTokenByHash(ctx context.Context, tokenHash string) (*model.NodeBootstrapToken, error) {
 	var token model.NodeBootstrapToken
 	err := s.mysqlInstance.Database().WithContext(ctx).
-		Where("cluster_uuid = ? AND token_hash = ? AND expires_at > ?", clusterUUID, tokenHash, time.Now()).
+		Where("token_hash = ? AND expires_at > ?", tokenHash, time.Now()).
 		First(&token).
 		Error
 	if err != nil {

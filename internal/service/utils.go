@@ -16,39 +16,15 @@ import (
 // sleepFn is swapped out in unit tests to avoid real waits.
 var sleepFn = time.Sleep
 
-// GenerateUserDataFromTemplate renders the init script of one new node. The bootstrap token is the only
-// sensitive value it takes: join tokens, Keystone tokens and application credentials have no parameter
-// here and no place in the template, so they cannot end up in user data. See issueNodeBootstrapToken.
-func GenerateUserDataFromTemplate(
-	initiliazeFlag,
-	rke2AgentType,
-	serverAddress,
-	kubeVersion,
-	clusterName,
-	clusterUUID,
-	projectUUID,
-	vkeAPIEndpoint,
-	vkeAgentVersion,
-	rke2NodeLabel,
-	rke2NodeTaints,
-	vkeCloudAuthURL,
-	clusterAutoscalerVersion,
-	cloudProviderVkeVersion,
-	clusterAgentVersion,
-	loadBalancerFloatingNetworkID,
-	bootstrapToken string,
-) (string, error) {
+// GenerateUserDataFromTemplate renders the init script of one new node. It takes three values and the
+// template has a place for nothing else: where VKE is, which vke-agent release to download, and the
+// node's bootstrap token. Nothing about the cluster or the node can end up in user data, and no join
+// token, Keystone token or application credential either; the node gets all of that from VKE when it
+// redeems the token. See issueNodeBootstrapToken.
+func GenerateUserDataFromTemplate(vkeAPIEndpoint, vkeAgentVersion, bootstrapToken string) (string, error) {
 	if bootstrapToken == "" {
-		// Without it the node has no way to get its join secrets.
+		// Without it the node has no way to learn what it is or to get its join secrets.
 		return "", errors.New("node user data needs a bootstrap token")
-	}
-	// The last point before the values leave VKE: whatever the request checks let through, and whatever
-	// an older build stored, a node is never started with a value its agent could misread. See node_values.go.
-	if !safeKubernetesVersion(kubeVersion) {
-		return "", ErrInvalidKubernetesVersion
-	}
-	if !safeNodeValues(rke2NodeLabel, rke2NodeTaints) {
-		return "", ErrInvalidNodeValue
 	}
 	shFile := "scripts/rke2-init-sh.tpl"
 	t, err := template.ParseFiles(shFile)
@@ -60,23 +36,9 @@ func GenerateUserDataFromTemplate(
 
 	// Every value is shell-quoted before it reaches the script; see shellQuote.
 	if err := t.Execute(&tpl, shellQuoteValues(map[string]string{
-		"initiliazeFlag":                initiliazeFlag,
-		"rke2AgentType":                 rke2AgentType,
-		"serverAddress":                 serverAddress,
-		"kubeVersion":                   kubeVersion,
-		"clusterName":                   clusterName,
-		"clusterUUID":                   clusterUUID,
-		"projectUUID":                   projectUUID,
-		"vkeAPIEndpoint":                vkeAPIEndpoint,
-		"vkeAgentVersion":               vkeAgentVersion,
-		"rke2NodeLabel":                 rke2NodeLabel,
-		"vkeCloudAuthURL":               vkeCloudAuthURL,
-		"clusterAutoscalerVersion":      clusterAutoscalerVersion,
-		"cloudProviderVkeVersion":       cloudProviderVkeVersion,
-		"clusterAgentVersion":           clusterAgentVersion,
-		"loadBalancerFloatingNetworkID": loadBalancerFloatingNetworkID,
-		"rke2NodeTaints":                rke2NodeTaints,
-		"bootstrapToken":                bootstrapToken,
+		"vkeAPIEndpoint":  vkeAPIEndpoint,
+		"vkeAgentVersion": vkeAgentVersion,
+		"bootstrapToken":  bootstrapToken,
 	})); err != nil {
 		return "", err
 	}

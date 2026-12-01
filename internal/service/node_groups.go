@@ -374,28 +374,21 @@ func (nodg *nodeGroupsService) AddNode(ctx context.Context, authToken string, cl
 	}
 
 	// The only sensitive value in the node's user data: no join token, and never the caller's token.
-	bootstrapToken, err := issueNodeBootstrapToken(ctx, nodg.repository, cluster.ClusterUUID, nodeBootstrapRoleJoin)
+	bootstrapToken, err := issueNodeBootstrapToken(ctx, nodg.repository, cluster.ClusterUUID, nodeBootstrapRoleJoin, nodeBootstrapSpec{
+		AgentType:     WorkerServerType,
+		KubeVersion:   cluster.ClusterVersion,
+		ServerAddress: cluster.ClusterEndpoint,
+		Labels:        strings.Join(nodeGroupLabelsArr, ","),
+		Taints:        strings.Join(nodeGroupTaintsArr, ","),
+	})
 	if err != nil {
 		nodg.logger.WithError(err).WithField("clusterUUID", cluster.ClusterUUID).Error("failed to issue node bootstrap token")
 		return resource.AddNodeResponse{}, err
 	}
 
-	rke2InitScript, err := GenerateUserDataFromTemplate("false",
-		WorkerServerType,
-		cluster.ClusterEndpoint,
-		cluster.ClusterVersion,
-		cluster.ClusterName,
-		cluster.ClusterUUID,
-		"",
+	rke2InitScript, err := GenerateUserDataFromTemplate(
 		config.GlobalConfig.GetWebConfig().Endpoint,
 		config.GlobalConfig.GetVkeAgentConfig().VkeAgentVersion,
-		strings.Join(nodeGroupLabelsArr, ","),
-		strings.Join(nodeGroupTaintsArr, ","),
-		"",
-		"",
-		"",
-		"",
-		config.GlobalConfig.GetPublicNetworkIDConfig().PublicNetworkID,
 		bootstrapToken,
 	)
 	if err != nil {
@@ -783,26 +776,19 @@ func (nodg *nodeGroupsService) CreateNodeGroup(ctx context.Context, authToken, c
 	// Rendered once per node: each node gets its own single-use token, the only sensitive value in its
 	// user data.
 	renderWorkerUserData := func() (string, error) {
-		bootstrapToken, err := issueNodeBootstrapToken(ctx, nodg.repository, cluster.ClusterUUID, nodeBootstrapRoleJoin)
+		bootstrapToken, err := issueNodeBootstrapToken(ctx, nodg.repository, cluster.ClusterUUID, nodeBootstrapRoleJoin, nodeBootstrapSpec{
+			AgentType:     WorkerServerType,
+			KubeVersion:   cluster.ClusterVersion,
+			ServerAddress: cluster.ClusterEndpoint,
+			Labels:        strings.Join(req.NodeGroupLabels, ","),
+			Taints:        strings.Join(req.NodeGroupTaints, ","),
+		})
 		if err != nil {
 			return "", err
 		}
-		return GenerateUserDataFromTemplate("false",
-			WorkerServerType,
-			cluster.ClusterEndpoint,
-			cluster.ClusterVersion,
-			cluster.ClusterName,
-			clusterID,
-			"",
+		return GenerateUserDataFromTemplate(
 			config.GlobalConfig.GetWebConfig().Endpoint,
 			config.GlobalConfig.GetVkeAgentConfig().VkeAgentVersion,
-			strings.Join(req.NodeGroupLabels, ","),
-			strings.Join(req.NodeGroupTaints, ","),
-			"",
-			"",
-			"",
-			"",
-			config.GlobalConfig.GetPublicNetworkIDConfig().PublicNetworkID,
 			bootstrapToken,
 		)
 	}

@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
-	"github.com/vmindtech/vke/config"
 	"github.com/vmindtech/vke/internal/dto/request"
 	"github.com/vmindtech/vke/internal/dto/resource"
 	"github.com/vmindtech/vke/pkg/constants"
@@ -76,7 +75,7 @@ func (lbc *loadbalancerService) withLog(ctx context.Context) *logrus.Entry {
 func (lbc *loadbalancerService) GetAmphoraesVrrpIp(authToken, loadBalancerID string) (resource.GetAmphoraesVrrpIpResponse, error) {
 	bg := context.Background()
 	token := strings.Clone(authToken)
-	r, err := http.NewRequest("GET", fmt.Sprintf("%s/%s/?loadbalancer_id=%s", config.GlobalConfig.GetEndpointsConfig().LoadBalancerEndpoint, constants.AmphoraePath, loadBalancerID), nil)
+	r, err := newOpenStackRequest(authToken, openStackLoadBalancer, "GET", fmt.Sprintf("%s/?loadbalancer_id=%s", constants.AmphoraePath, loadBalancerID), nil)
 	if err != nil {
 		lbc.withLog(bg).WithFields(logrus.Fields{
 			"loadBalancerID": loadBalancerID,
@@ -116,7 +115,7 @@ func (lbc *loadbalancerService) GetAmphoraesVrrpIp(authToken, loadBalancerID str
 func (lbc *loadbalancerService) ListLoadBalancer(ctx context.Context, authToken, loadBalancerID string) (resource.ListLoadBalancerResponse, error) {
 	token := strings.Clone(authToken)
 
-	r, err := http.NewRequest("GET", fmt.Sprintf("%s/%s/%s", config.GlobalConfig.GetEndpointsConfig().LoadBalancerEndpoint, constants.LoadBalancerPath, loadBalancerID), nil)
+	r, err := newOpenStackRequest(authToken, openStackLoadBalancer, "GET", fmt.Sprintf("%s/%s", constants.LoadBalancerPath, loadBalancerID), nil)
 	if err != nil {
 		lbc.withLog(ctx).WithFields(logrus.Fields{
 			"loadBalancerID": loadBalancerID,
@@ -160,8 +159,7 @@ func (lbc *loadbalancerService) FindLoadBalancerIDByName(ctx context.Context, au
 		return "", nil
 	}
 	token := strings.Clone(authToken)
-	u := fmt.Sprintf("%s/%s?name=%s", config.GlobalConfig.GetEndpointsConfig().LoadBalancerEndpoint, constants.LoadBalancerPath, url.QueryEscape(name))
-	r, err := http.NewRequest("GET", u, nil)
+	r, err := newOpenStackRequest(authToken, openStackLoadBalancer, "GET", fmt.Sprintf("%s?name=%s", constants.LoadBalancerPath, url.QueryEscape(name)), nil)
 	if err != nil {
 		return "", err
 	}
@@ -192,8 +190,7 @@ func (lbc *loadbalancerService) ListLoadBalancerIDsByName(ctx context.Context, a
 		return nil, nil
 	}
 	token := strings.Clone(authToken)
-	u := fmt.Sprintf("%s/%s?name=%s", config.GlobalConfig.GetEndpointsConfig().LoadBalancerEndpoint, constants.LoadBalancerPath, url.QueryEscape(name))
-	r, err := http.NewRequest("GET", u, nil)
+	r, err := newOpenStackRequest(authToken, openStackLoadBalancer, "GET", fmt.Sprintf("%s?name=%s", constants.LoadBalancerPath, url.QueryEscape(name)), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -231,7 +228,7 @@ func (lbc *loadbalancerService) CreateLoadBalancer(ctx context.Context, authToke
 		}).WithError(err).Error("failed to marshal request")
 		return resource.CreateLoadBalancerResponse{}, err
 	}
-	r, err := http.NewRequest("POST", fmt.Sprintf("%s/%s", config.GlobalConfig.GetEndpointsConfig().LoadBalancerEndpoint, constants.LoadBalancerPath), bytes.NewBuffer(data))
+	r, err := newOpenStackRequest(authToken, openStackLoadBalancer, "POST", constants.LoadBalancerPath, bytes.NewBuffer(data))
 	if err != nil {
 		lbc.withLog(ctx).WithFields(logrus.Fields{
 			"loadBalancerName": req.LoadBalancer.Name,
@@ -283,7 +280,7 @@ func (lbc *loadbalancerService) CreateListener(ctx context.Context, authToken st
 		return resource.CreateListenerResponse{}, err
 	}
 
-	r, err := http.NewRequest("POST", fmt.Sprintf("%s/%s", config.GlobalConfig.GetEndpointsConfig().LoadBalancerEndpoint, constants.ListenersPath), bytes.NewBuffer(data))
+	r, err := newOpenStackRequest(authToken, openStackLoadBalancer, "POST", constants.ListenersPath, bytes.NewBuffer(data))
 	if err != nil {
 		lbc.withLog(ctx).WithFields(logrus.Fields{
 			"loadBalancerID": req.Listener.LoadbalancerID,
@@ -347,7 +344,7 @@ func (lbc *loadbalancerService) CreatePool(ctx context.Context, authToken string
 		return resource.CreatePoolResponse{}, err
 	}
 
-	r, err := http.NewRequest("POST", fmt.Sprintf("%s/%s", config.GlobalConfig.GetEndpointsConfig().LoadBalancerEndpoint, constants.ListenerPoolPath), bytes.NewBuffer(data))
+	r, err := newOpenStackRequest(authToken, openStackLoadBalancer, "POST", constants.ListenerPoolPath, bytes.NewBuffer(data))
 	if err != nil {
 		lbc.withLog(ctx).WithFields(logrus.Fields{
 			"listenerID": req.Pool.ListenerID,
@@ -411,7 +408,7 @@ func (lbc *loadbalancerService) CreateMember(ctx context.Context, authToken, poo
 		return err
 	}
 
-	r, err := http.NewRequest("POST", fmt.Sprintf("%s/%s/%s/members", config.GlobalConfig.GetEndpointsConfig().LoadBalancerEndpoint, constants.CreateMemberPath, poolID), bytes.NewBuffer(data))
+	r, err := newOpenStackRequest(authToken, openStackLoadBalancer, "POST", fmt.Sprintf("%s/%s/members", constants.CreateMemberPath, poolID), bytes.NewBuffer(data))
 	if err != nil {
 		lbc.withLog(ctx).WithFields(logrus.Fields{
 			"poolID": poolID,
@@ -462,7 +459,7 @@ func (lbc *loadbalancerService) CreateMember(ctx context.Context, authToken, poo
 
 func (lbc *loadbalancerService) ListListener(ctx context.Context, authToken, listenerID string) (resource.ListListenerResponse, error) {
 	token := strings.Clone(authToken)
-	r, err := http.NewRequest("GET", fmt.Sprintf("%s/%s/%s", config.GlobalConfig.GetEndpointsConfig().LoadBalancerEndpoint, constants.ListenersPath, listenerID), nil)
+	r, err := newOpenStackRequest(authToken, openStackLoadBalancer, "GET", fmt.Sprintf("%s/%s", constants.ListenersPath, listenerID), nil)
 	if err != nil {
 		lbc.withLog(ctx).WithFields(logrus.Fields{
 			"listenerID": listenerID,
@@ -525,7 +522,7 @@ func (lbc *loadbalancerService) GetPoolDetail(ctx context.Context, authToken, po
 
 func (lbc *loadbalancerService) getPool(ctx context.Context, authToken, poolID string) (resource.PoolDetail, error) {
 	token := strings.Clone(authToken)
-	r, err := http.NewRequest("GET", fmt.Sprintf("%s/%s/%s", config.GlobalConfig.GetEndpointsConfig().LoadBalancerEndpoint, constants.ListenerPoolPath, poolID), nil)
+	r, err := newOpenStackRequest(authToken, openStackLoadBalancer, "GET", fmt.Sprintf("%s/%s", constants.ListenerPoolPath, poolID), nil)
 	if err != nil {
 		return resource.PoolDetail{}, err
 	}
@@ -686,7 +683,7 @@ func (lbc *loadbalancerService) CreateHealthHTTPMonitor(ctx context.Context, aut
 		}).WithError(err).Error("failed to marshal request")
 		return err
 	}
-	r, err := http.NewRequest("POST", fmt.Sprintf("%s/%s", config.GlobalConfig.GetEndpointsConfig().LoadBalancerEndpoint, constants.HealthMonitorPath), bytes.NewBuffer(data))
+	r, err := newOpenStackRequest(authToken, openStackLoadBalancer, "POST", constants.HealthMonitorPath, bytes.NewBuffer(data))
 	if err != nil {
 		lbc.withLog(ctx).WithFields(logrus.Fields{
 			"poolID": req.HealthMonitor.PoolID,
@@ -744,7 +741,7 @@ func (lbc *loadbalancerService) CreateHealthTCPMonitor(ctx context.Context, auth
 		}).WithError(err).Error("failed to marshal request")
 		return err
 	}
-	r, err := http.NewRequest("POST", fmt.Sprintf("%s/%s", config.GlobalConfig.GetEndpointsConfig().LoadBalancerEndpoint, constants.HealthMonitorPath), bytes.NewBuffer(data))
+	r, err := newOpenStackRequest(authToken, openStackLoadBalancer, "POST", constants.HealthMonitorPath, bytes.NewBuffer(data))
 	if err != nil {
 		lbc.withLog(ctx).WithFields(logrus.Fields{
 			"poolID": req.HealthMonitor.PoolID,
@@ -834,7 +831,7 @@ func (lbc *loadbalancerService) CheckLoadBalancerOperationStatus(ctx context.Con
 
 func (lbc *loadbalancerService) GetLoadBalancerPools(ctx context.Context, authToken, loadBalancerID string) (resource.GetLoadBalancerPoolsResponse, error) {
 	token := strings.Clone(authToken)
-	r, err := http.NewRequest("GET", fmt.Sprintf("%s/%s/%s", config.GlobalConfig.GetEndpointsConfig().LoadBalancerEndpoint, constants.LoadBalancerPath, loadBalancerID), nil)
+	r, err := newOpenStackRequest(authToken, openStackLoadBalancer, "GET", fmt.Sprintf("%s/%s", constants.LoadBalancerPath, loadBalancerID), nil)
 	if err != nil {
 		lbc.withLog(ctx).WithError(err).Error("failed to create request")
 		return resource.GetLoadBalancerPoolsResponse{}, err
@@ -897,7 +894,7 @@ func (lbc *loadbalancerService) GetLoadBalancerPools(ctx context.Context, authTo
 
 func (lbc *loadbalancerService) DeleteLoadbalancerPools(ctx context.Context, authToken, poolID string) error {
 	token := strings.Clone(authToken)
-	r, err := http.NewRequest("DELETE", fmt.Sprintf("%s/%s/%s", config.GlobalConfig.GetEndpointsConfig().LoadBalancerEndpoint, constants.ListenerPoolPath, poolID), nil)
+	r, err := newOpenStackRequest(authToken, openStackLoadBalancer, "DELETE", fmt.Sprintf("%s/%s", constants.ListenerPoolPath, poolID), nil)
 	if err != nil {
 		lbc.withLog(ctx).WithError(err).Error("failed to create request")
 		return err
@@ -927,7 +924,7 @@ func (lbc *loadbalancerService) CheckLoadBalancerDeletingPools(ctx context.Conte
 		if time.Now().After(deadline) {
 			return fmt.Errorf("timeout waiting for load balancer pool deletion")
 		}
-		r, err := http.NewRequest("GET", fmt.Sprintf("%s/%s/%s", config.GlobalConfig.GetEndpointsConfig().LoadBalancerEndpoint, constants.ListenerPoolPath, poolID), nil)
+		r, err := newOpenStackRequest(authToken, openStackLoadBalancer, "GET", fmt.Sprintf("%s/%s", constants.ListenerPoolPath, poolID), nil)
 		if err != nil {
 			lbc.withLog(ctx).WithFields(logrus.Fields{
 				"poolID": poolID,
@@ -972,7 +969,7 @@ func (lbc *loadbalancerService) CheckLoadBalancerDeletingPools(ctx context.Conte
 }
 func (lbc *loadbalancerService) GetLoadBalancerListeners(ctx context.Context, authToken, loadBalancerID string) (resource.GetLoadBalancerListenersResponse, error) {
 	token := strings.Clone(authToken)
-	r, err := http.NewRequest("GET", fmt.Sprintf("%s/%s/%s", config.GlobalConfig.GetEndpointsConfig().LoadBalancerEndpoint, constants.LoadBalancerPath, loadBalancerID), nil)
+	r, err := newOpenStackRequest(authToken, openStackLoadBalancer, "GET", fmt.Sprintf("%s/%s", constants.LoadBalancerPath, loadBalancerID), nil)
 	if err != nil {
 		lbc.withLog(ctx).WithError(err).Error("failed to create request")
 		return resource.GetLoadBalancerListenersResponse{}, err
@@ -1032,7 +1029,7 @@ func (lbc *loadbalancerService) GetLoadBalancerListeners(ctx context.Context, au
 
 func (lbc *loadbalancerService) DeleteLoadbalancerListeners(ctx context.Context, authToken, listenerID string) error {
 	token := strings.Clone(authToken)
-	r, err := http.NewRequest("DELETE", fmt.Sprintf("%s/%s/%s", config.GlobalConfig.GetEndpointsConfig().LoadBalancerEndpoint, constants.ListenersPath, listenerID), nil)
+	r, err := newOpenStackRequest(authToken, openStackLoadBalancer, "DELETE", fmt.Sprintf("%s/%s", constants.ListenersPath, listenerID), nil)
 	if err != nil {
 		lbc.withLog(ctx).WithError(err).Error("failed to create request")
 		return err
@@ -1062,7 +1059,7 @@ func (lbc *loadbalancerService) CheckLoadBalancerDeletingListeners(ctx context.C
 		if time.Now().After(deadline) {
 			return fmt.Errorf("timeout waiting for load balancer listener deletion")
 		}
-		r, err := http.NewRequest("GET", fmt.Sprintf("%s/%s/%s", config.GlobalConfig.GetEndpointsConfig().LoadBalancerEndpoint, constants.ListenersPath, listenerID), nil)
+		r, err := newOpenStackRequest(authToken, openStackLoadBalancer, "GET", fmt.Sprintf("%s/%s", constants.ListenersPath, listenerID), nil)
 		if err != nil {
 			lbc.withLog(ctx).WithError(err).Error("failed to create request")
 			return err
@@ -1104,7 +1101,7 @@ func (lbc *loadbalancerService) CheckLoadBalancerDeletingListeners(ctx context.C
 
 func (lbc *loadbalancerService) DeleteLoadbalancer(ctx context.Context, authToken, loadBalancerID string) error {
 	token := strings.Clone(authToken)
-	r, err := http.NewRequest("DELETE", fmt.Sprintf("%s/%s/%s", config.GlobalConfig.GetEndpointsConfig().LoadBalancerEndpoint, constants.LoadBalancerPath, loadBalancerID), nil)
+	r, err := newOpenStackRequest(authToken, openStackLoadBalancer, "DELETE", fmt.Sprintf("%s/%s", constants.LoadBalancerPath, loadBalancerID), nil)
 	if err != nil {
 		lbc.withLog(ctx).WithFields(logrus.Fields{
 			"loadBalancerID": loadBalancerID,
@@ -1140,7 +1137,7 @@ func (lbc *loadbalancerService) WaitForLoadBalancerDeleted(ctx context.Context, 
 		if time.Now().After(deadline) {
 			return fmt.Errorf("timeout waiting for load balancer deletion")
 		}
-		r, err := http.NewRequest("GET", fmt.Sprintf("%s/%s/%s", config.GlobalConfig.GetEndpointsConfig().LoadBalancerEndpoint, constants.LoadBalancerPath, loadBalancerID), nil)
+		r, err := newOpenStackRequest(authToken, openStackLoadBalancer, "GET", fmt.Sprintf("%s/%s", constants.LoadBalancerPath, loadBalancerID), nil)
 		if err != nil {
 			lbc.withLog(ctx).WithFields(logrus.Fields{
 				"loadBalancerID": loadBalancerID,
@@ -1186,7 +1183,7 @@ func (lbc *loadbalancerService) WaitForLoadBalancerDeleted(ctx context.Context, 
 
 func (lbc *loadbalancerService) LoadBalancerAbsent(ctx context.Context, authToken, loadBalancerID string) (bool, error) {
 	token := strings.Clone(authToken)
-	r, err := http.NewRequest("GET", fmt.Sprintf("%s/%s/%s", config.GlobalConfig.GetEndpointsConfig().LoadBalancerEndpoint, constants.LoadBalancerPath, loadBalancerID), nil)
+	r, err := newOpenStackRequest(authToken, openStackLoadBalancer, "GET", fmt.Sprintf("%s/%s", constants.LoadBalancerPath, loadBalancerID), nil)
 	if err != nil {
 		return false, err
 	}

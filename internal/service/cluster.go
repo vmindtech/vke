@@ -81,10 +81,10 @@ type IClusterService interface {
 	// Keystone with the caller's token and drops VKE's staged copies. Call it once the delete job is queued.
 	RevokeClusterCredentials(ctx context.Context, authToken, clusterID string) error
 	RunDestroyCluster(ctx context.Context, legacyCallerToken string, clusterID string) error
-	// RedeemNodeBootstrapToken exchanges the single-use token from a new node's user data for the node's
-	// join secrets. It is authenticated by the token alone and returns ErrNodeBootstrapRejected when the
-	// token is not valid for the cluster.
-	RedeemNodeBootstrapToken(ctx context.Context, clusterID, token string) (resource.NodeBootstrapResponse, error)
+	// RedeemNodeBootstrapToken exchanges the single-use token from a new node's user data for what the
+	// node needs to join: its join secrets and what it is. The token is the whole request; it names the
+	// cluster by itself. ErrNodeBootstrapRejected means the token is not valid.
+	RedeemNodeBootstrapToken(ctx context.Context, token string) (resource.NodeBootstrapResponse, error)
 	UpdateCluster(ctx context.Context, authToken, clusterID string, req request.UpdateClusterRequest) (resource.UpdateClusterResponse, error)
 	GetClusterErrors(ctx context.Context, authToken, clusterID string) ([]resource.GetClusterErrorsResponse, error)
 	GetKubeConfig(ctx context.Context, authToken, clusterID string) (resource.GetKubeConfigResponse, error)
@@ -1936,26 +1936,17 @@ func (c *clusterService) stepEnsureComputes(ctx context.Context, authToken strin
 			return fmt.Errorf("computes: no network_port_master for master-1")
 		}
 		portIdx := 0
-		bootstrapToken, err := issueNodeBootstrapToken(ctx, c.repository, cluster.ClusterUUID, nodeBootstrapRoleInit)
+		bootstrapToken, err := issueNodeBootstrapToken(ctx, c.repository, cluster.ClusterUUID, nodeBootstrapRoleInit, nodeBootstrapSpec{
+			AgentType:     MasterServerType,
+			KubeVersion:   req.KubernetesVersion,
+			ServerAddress: cluster.ClusterEndpoint,
+		})
 		if err != nil {
 			return err
 		}
-		rke2InitScript, err := GenerateUserDataFromTemplate("true",
-			MasterServerType,
-			cluster.ClusterEndpoint,
-			req.KubernetesVersion,
-			req.ClusterName,
-			cluster.ClusterUUID,
-			req.ProjectID,
+		rke2InitScript, err := GenerateUserDataFromTemplate(
 			config.GlobalConfig.GetWebConfig().Endpoint,
 			config.GlobalConfig.GetVkeAgentConfig().VkeAgentVersion,
-			"",
-			"",
-			fmt.Sprintf("%s/v3/", config.GlobalConfig.GetEndpointsConfig().EnvoyEndpoint),
-			config.GlobalConfig.GetVkeAgentConfig().ClusterAutoscalerVersion,
-			config.GlobalConfig.GetVkeAgentConfig().CloudProviderVkeVersion,
-			config.GlobalConfig.GetVkeAgentConfig().ClusterAgentVersion,
-			config.GlobalConfig.GetPublicNetworkIDConfig().PublicNetworkID,
 			bootstrapToken,
 		)
 		if err != nil {
@@ -2105,26 +2096,17 @@ func (c *clusterService) stepEnsurePostKubeconfigComputes(ctx context.Context, a
 			masterNames[wantName] = struct{}{}
 			continue
 		}
-		bootstrapToken, err := issueNodeBootstrapToken(ctx, c.repository, cluster.ClusterUUID, nodeBootstrapRoleJoin)
+		bootstrapToken, err := issueNodeBootstrapToken(ctx, c.repository, cluster.ClusterUUID, nodeBootstrapRoleJoin, nodeBootstrapSpec{
+			AgentType:     MasterServerType,
+			KubeVersion:   req.KubernetesVersion,
+			ServerAddress: cluster.ClusterEndpoint,
+		})
 		if err != nil {
 			return err
 		}
-		rke2InitScript, err := GenerateUserDataFromTemplate("false",
-			MasterServerType,
-			cluster.ClusterEndpoint,
-			req.KubernetesVersion,
-			req.ClusterName,
-			cluster.ClusterUUID,
-			req.ProjectID,
+		rke2InitScript, err := GenerateUserDataFromTemplate(
 			config.GlobalConfig.GetWebConfig().Endpoint,
 			config.GlobalConfig.GetVkeAgentConfig().VkeAgentVersion,
-			"",
-			"",
-			fmt.Sprintf("%s/v3/", config.GlobalConfig.GetEndpointsConfig().EnvoyEndpoint),
-			config.GlobalConfig.GetVkeAgentConfig().ClusterAutoscalerVersion,
-			config.GlobalConfig.GetVkeAgentConfig().CloudProviderVkeVersion,
-			config.GlobalConfig.GetVkeAgentConfig().ClusterAgentVersion,
-			config.GlobalConfig.GetPublicNetworkIDConfig().PublicNetworkID,
 			bootstrapToken,
 		)
 		if err != nil {
@@ -2196,26 +2178,19 @@ func (c *clusterService) stepEnsurePostKubeconfigComputes(ctx context.Context, a
 	}
 
 	for i := len(existingWorkers); i < req.WorkerNodeGroupMinSize && i < len(workerPorts); i++ {
-		bootstrapToken, err := issueNodeBootstrapToken(ctx, c.repository, cluster.ClusterUUID, nodeBootstrapRoleJoin)
+		bootstrapToken, err := issueNodeBootstrapToken(ctx, c.repository, cluster.ClusterUUID, nodeBootstrapRoleJoin, nodeBootstrapSpec{
+			AgentType:     WorkerServerType,
+			KubeVersion:   req.KubernetesVersion,
+			ServerAddress: cluster.ClusterEndpoint,
+			Labels:        workerNodeGroupLabelsCSV,
+			Taints:        workerNodeGroupTaintsCSV,
+		})
 		if err != nil {
 			return err
 		}
-		workerInitScript, err := GenerateUserDataFromTemplate("false",
-			WorkerServerType,
-			cluster.ClusterEndpoint,
-			req.KubernetesVersion,
-			req.ClusterName,
-			cluster.ClusterUUID,
-			req.ProjectID,
+		workerInitScript, err := GenerateUserDataFromTemplate(
 			config.GlobalConfig.GetWebConfig().Endpoint,
 			config.GlobalConfig.GetVkeAgentConfig().VkeAgentVersion,
-			workerNodeGroupLabelsCSV,
-			workerNodeGroupTaintsCSV,
-			fmt.Sprintf("%s/v3/", config.GlobalConfig.GetEndpointsConfig().EnvoyEndpoint),
-			config.GlobalConfig.GetVkeAgentConfig().ClusterAutoscalerVersion,
-			config.GlobalConfig.GetVkeAgentConfig().CloudProviderVkeVersion,
-			config.GlobalConfig.GetVkeAgentConfig().ClusterAgentVersion,
-			config.GlobalConfig.GetPublicNetworkIDConfig().PublicNetworkID,
 			bootstrapToken,
 		)
 		if err != nil {

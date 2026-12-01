@@ -696,9 +696,10 @@ func (a *appHandler) GetClusterErrors(c *fiber.Ctx) error {
 }
 
 // NodeBootstrap is called by vke-agent on a node that is starting. It is authenticated by the single-use
-// token from the node's user data, not by a Keystone token: the node has no other credential yet.
+// token from the node's user data, not by a Keystone token: the node has no other credential yet. The
+// request names no cluster. The token is the node's whole claim, and VKE knows which cluster it was
+// issued for; nothing about the cluster is said back unless the token is good.
 func (a *appHandler) NodeBootstrap(c *fiber.Ctx) error {
-	clusterID := c.Params("cluster_id")
 	ctx := context.Background()
 
 	// The response carries the cluster's join token and, for the first master, an application credential.
@@ -707,19 +708,19 @@ func (a *appHandler) NodeBootstrap(c *fiber.Ctx) error {
 	token := strings.TrimSpace(c.Get("X-Bootstrap-Token"))
 	if token == "" {
 		return c.Status(fiber.StatusUnauthorized).JSON(
-			response.NewErrorResponseWithDetails(fiber.ErrUnauthorized, utils.UnauthorizedMsg, clusterID, "", ""))
+			response.NewErrorResponseWithDetails(fiber.ErrUnauthorized, utils.UnauthorizedMsg, "", "", ""))
 	}
 
-	resp, err := a.appService.Cluster().RedeemNodeBootstrapToken(ctx, clusterID, token)
+	resp, err := a.appService.Cluster().RedeemNodeBootstrapToken(ctx, token)
 	if err != nil {
 		if errors.Is(err, service.ErrNodeBootstrapRejected) {
 			// Unknown, expired and already-used tokens are not told apart.
 			return c.Status(fiber.StatusUnauthorized).JSON(
-				response.NewErrorResponseWithDetails(fiber.ErrUnauthorized, utils.UnauthorizedMsg, clusterID, "", ""))
+				response.NewErrorResponseWithDetails(fiber.ErrUnauthorized, utils.UnauthorizedMsg, "", "", ""))
 		}
 		// The token was not consumed; the node may try again.
 		return c.Status(fiber.StatusInternalServerError).JSON(
-			response.NewErrorResponseWithDetails(err, utils.FailedToBootstrapNodeMsg, clusterID, "", ""))
+			response.NewErrorResponseWithDetails(err, utils.FailedToBootstrapNodeMsg, "", "", ""))
 	}
 	return c.JSON(response.NewSuccessResponse(resp))
 }

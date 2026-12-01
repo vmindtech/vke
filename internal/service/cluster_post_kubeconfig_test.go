@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -106,17 +105,18 @@ func TestPostKubeconfigComputes_CreateResumeAndAdopt(t *testing.T) {
 				assert.True(t, volume.DeleteOnTermination)
 				data, err := base64.StdEncoding.DecodeString(got.Server.UserData)
 				require.NoError(t, err)
-				args := strings.Fields(string(data))
-				assert.Contains(t, args, "--initialize=false")
-				for _, value := range []string{"hash.vke.example.com", "v1.28.3"} {
-					assert.Contains(t, string(data), value)
-				}
-				// The only sensitive value in a joining node's user data is its own single-use token.
+				// A joining node's user data holds its own single-use token and nothing about the
+				// cluster or the node. What the node is waits with the token until the node asks.
 				require.Len(t, *issued, len(createdNames))
-				assertOnlyBootstrapTokenInUserData(t, string(data), (*issued)[len(createdNames)-1], "reg-token", "ac-1", "app-secret")
+				node := (*issued)[len(createdNames)-1]
+				assertOnlyBootstrapTokenInUserData(t, string(data), node, "reg-token", "ac-1", "app-secret", "demo")
+				assert.Equal(t, "hash.vke.example.com", node.ServerAddress)
+				assert.Equal(t, "v1.28.3", node.KubeVersion)
 				var index int
 				if _, err := fmt.Sscanf(got.Server.Name, "demo-master-%d", &index); err == nil {
-					assert.Contains(t, args, "--rke2AgentType=server")
+					assert.Equal(t, MasterServerType, node.AgentType)
+					assert.Empty(t, node.NodeLabels)
+					assert.Empty(t, node.NodeTaints)
 					assert.Equal(t, "flavor-m", got.Server.FlavorRef)
 					assert.Equal(t, "srvgrp-m", got.SchedulerHints.Group)
 					assert.Equal(t, fmt.Sprintf("port-m%d", index), got.Server.Networks[0].Port)
@@ -125,15 +125,14 @@ func TestPostKubeconfigComputes_CreateResumeAndAdopt(t *testing.T) {
 				} else {
 					_, err := fmt.Sscanf(got.Server.Name, "demo-default-wg-%d", &index)
 					require.NoError(t, err)
-					assert.Contains(t, args, "--rke2AgentType=agent")
+					assert.Equal(t, WorkerServerType, node.AgentType)
 					assert.Equal(t, "flavor-w", got.Server.FlavorRef)
 					assert.Equal(t, "srvgrp-w", got.SchedulerHints.Group)
 					assert.Equal(t, fmt.Sprintf("port-w%d", index), got.Server.Networks[0].Port)
 					assert.Equal(t, []request.SecurityGroups{{Name: "sg-w"}, {Name: "sg-s"}}, got.Server.SecurityGroups)
 					assert.Equal(t, req.WorkerDiskSizeGB, volume.VolumeSize)
-					for _, value := range []string{"team=platform", "env=test", "dedicated=workers:NoSchedule"} {
-						assert.Contains(t, string(data), value)
-					}
+					assert.Equal(t, "team=platform,env=test", node.NodeLabels)
+					assert.Contains(t, node.NodeTaints, "dedicated=workers:NoSchedule")
 				}
 				return resource.CreateComputeResponse{}, nil
 			}).Times(len(wantNames))

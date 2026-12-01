@@ -72,34 +72,29 @@ func TestSafeNodeValues(t *testing.T) {
 	}
 }
 
-// The script is the last place the values pass before they are on a node, so it refuses them even if
-// they got into the database some other way (an older build, a direct write).
-func TestGenerateUserDataFromTemplate_RefusesValuesTheAgentCouldMisread(t *testing.T) {
-	testutil.ChdirRepoRoot(t)
-
-	render := func(version, labels, taints string) (string, error) {
-		return GenerateUserDataFromTemplate(
-			"false", "agent", "10.0.0.5", version,
-			"demo-cluster", "cluster-uuid-1", "", "https://vke.example.com",
-			"v1.0.0", labels, taints, "", "", "", "", "public-net-id", "bootstrap-token",
-		)
+// A node's values are checked before its server exists, so they are refused even if they got into the
+// database some other way (an older build, a direct write): no token is stored and no node is started.
+// The same check runs again when the node asks for them; see TestRedeemNodeBootstrapToken_Rejected.
+func TestIssueNodeBootstrapToken_RefusesValuesTheAgentCouldMisread(t *testing.T) {
+	issue := func(version, labels, taints string) (string, error) {
+		repo, _ := bootstrapRepo(t) // no PutBootstrapToken expectation: nothing is stored
+		testutil.SetConfig(t, map[string]any{"VKE_API_ENDPOINT": "https://vke.example.com"})
+		return issueNodeBootstrapToken(context.Background(), repo, "cid-1", nodeBootstrapRoleJoin, nodeBootstrapSpec{
+			AgentType: WorkerServerType, KubeVersion: version, ServerAddress: "hash.vke.example.com", Labels: labels, Taints: taints,
+		})
 	}
 
-	got, err := render("v1.37.1+rke2r1", "nodegroup-name=workers,example.com/role=gpu", "dedicated=gpu:NoSchedule")
-	require.NoError(t, err)
-	assert.Contains(t, got, "--kubeversion=v1.37.1+rke2r1 ")
-
 	for _, version := range hostileVersions {
-		got, err := render(version, "nodegroup-name=workers", "")
+		got, err := issue(version, "nodegroup-name=workers", "")
 		require.ErrorIsf(t, err, ErrInvalidKubernetesVersion, "version %q", version)
 		assert.Empty(t, got)
 	}
 
-	got, err = render("v1.37.1+rke2r1", "a=b\nserver: https://other.example:9345", "")
+	got, err := issue("v1.37.1+rke2r1", "a=b\nserver: https://other.example:9345", "")
 	require.ErrorIs(t, err, ErrInvalidNodeValue)
 	assert.Empty(t, got)
 
-	got, err = render("v1.37.1+rke2r1", "a=b", "k=v:NoSchedule\ntoken: x")
+	got, err = issue("v1.37.1+rke2r1", "a=b", "k=v:NoSchedule\ntoken: x")
 	require.ErrorIs(t, err, ErrInvalidNodeValue)
 	assert.Empty(t, got)
 }

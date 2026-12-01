@@ -75,10 +75,7 @@ func brokenBodyClient(status int) http.Client {
 // be read: one dropped connection took the API server, or the worker and every job it was running,
 // down. Reaching the assertions at all is the point of the test; under the old code the test binary exits.
 func TestOpenStackCreates_UnreadableErrorBodyIsAnErrorNotAProcessExit(t *testing.T) {
-	testutil.SetConfig(t, map[string]any{
-		"COMPUTE_ENDPOINT": "http://nova.invalid",
-		"NETWORK_ENDPOINT": "http://neutron.invalid",
-	})
+	useTestCatalog(t, map[string]string{"compute": "http://nova.invalid", "network": "http://neutron.invalid"})
 	compute := &computeService{logger: testutil.NopLogger(), client: brokenBodyClient(http.StatusInternalServerError)}
 	network := &networkService{logger: testutil.NopLogger(), client: brokenBodyClient(http.StatusInternalServerError)}
 
@@ -180,7 +177,7 @@ func TestNetworkService_EveryCallGivesUpOnAnEndpointThatDoesNotAnswer(t *testing
 		close(release)
 		server.Close()
 	})
-	testutil.SetConfig(t, map[string]any{"NETWORK_ENDPOINT": server.URL, "COMPUTE_ENDPOINT": server.URL})
+	useTestCatalog(t, map[string]string{"network": server.URL, "compute": server.URL})
 
 	svc := &networkService{logger: testutil.NopLogger(), client: http.Client{Timeout: 50 * time.Millisecond}}
 	ctx := context.Background()

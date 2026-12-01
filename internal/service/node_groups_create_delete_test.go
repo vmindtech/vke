@@ -105,17 +105,19 @@ func TestCreateNodeGroup_CreatesMinimumWorkersAndPersistsMetadata(t *testing.T) 
 				assert.Equal(t, 30, worker.Server.BlockDeviceMappingV2[0].VolumeSize)
 				script, err := base64.StdEncoding.DecodeString(worker.Server.UserData)
 				require.NoError(t, err)
+				// Neither the join token nor the caller's own Keystone token, which created the
+				// servers, is left in their user data, and nothing about the cluster or the node group.
+				require.Len(t, *issued, 2)
+				assertOnlyBootstrapTokenInUserData(t, string(script), (*issued)[index], "reg-token", "demo")
+				// The labels and taints of the request wait with each token until its node asks.
 				wantLabel := "nodegroup-name=workers"
 				if len(labels) > 0 {
 					wantLabel = labels[0]
 				}
-				for _, value := range []string{wantLabel, "dedicated=worker:NoSchedule", "api.example.test"} {
-					assert.Contains(t, string(script), value)
-				}
-				// Neither the join token nor the caller's own Keystone token, which created the
-				// servers, is left in their user data.
-				require.Len(t, *issued, 2)
-				assertOnlyBootstrapTokenInUserData(t, string(script), (*issued)[index], "reg-token")
+				assert.Equal(t, WorkerServerType, (*issued)[index].AgentType)
+				assert.Equal(t, "api.example.test", (*issued)[index].ServerAddress)
+				assert.Contains(t, (*issued)[index].NodeLabels, wantLabel)
+				assert.Contains(t, (*issued)[index].NodeTaints, "dedicated=worker:NoSchedule")
 			}
 			assert.NotEqual(t, (*issued)[0].TokenHash, (*issued)[1].TokenHash, "a bootstrap token is single-use: every node needs its own")
 			require.NotNil(t, saved)

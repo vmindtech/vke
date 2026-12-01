@@ -61,13 +61,34 @@ type GetKubeConfigResponse struct {
 	Encryption string `json:"encryption,omitempty"`
 }
 
-// NodeBootstrapResponse is what a new node receives in exchange for the bootstrap token in its user data.
+// NodeBootstrapResponse is what a new node receives in exchange for the bootstrap token in its user data:
+// everything it needs to join, since user data says nothing about the cluster or the node.
 type NodeBootstrapResponse struct {
 	RKE2Token string `json:"rke2Token"`
 	// The in-cluster application credential; set only for the first master, which installs the
 	// components that use it.
 	ApplicationCredentialID     string `json:"applicationCredentialId,omitempty"`
 	ApplicationCredentialSecret string `json:"applicationCredentialSecret,omitempty"`
+
+	// What the node is and how it joins. Initialize is true for the first master only.
+	Initialize    bool   `json:"initialize"`
+	RKE2AgentType string `json:"rke2AgentType"`
+	ServerAddress string `json:"serverAddress"`
+	KubeVersion   string `json:"kubeVersion"`
+	// Comma-separated, the way RKE2 takes them.
+	NodeLabels string `json:"nodeLabels,omitempty"`
+	NodeTaints string `json:"nodeTaints,omitempty"`
+
+	// Set only for the first master, which registers the cluster with VKE and installs its components.
+	// A joining node is not told which cluster it is in.
+	ClusterName                   string `json:"clusterName,omitempty"`
+	ClusterUUID                   string `json:"clusterUuid,omitempty"`
+	ProjectUUID                   string `json:"projectUuid,omitempty"`
+	CloudAuthURL                  string `json:"cloudAuthUrl,omitempty"`
+	ClusterAutoscalerVersion      string `json:"clusterAutoscalerVersion,omitempty"`
+	CloudProviderVkeVersion       string `json:"cloudProviderVkeVersion,omitempty"`
+	ClusterAgentVersion           string `json:"clusterAgentVersion,omitempty"`
+	LoadBalancerFloatingNetworkID string `json:"loadBalancerFloatingNetworkId,omitempty"`
 }
 
 type GetClusterErrorsResponse struct {

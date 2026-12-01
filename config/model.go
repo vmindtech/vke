@@ -43,13 +43,17 @@ type EncryptionConfig struct {
 	Key string
 }
 
+// APIEndpointsConfig says where OpenStack is. Keystone is the only service with an address here: compute,
+// network, load balancer and block storage are read from Keystone's service catalog by service type.
 type APIEndpointsConfig struct {
-	ComputeEndpoint      string
-	NetworkEndpoint      string
-	LoadBalancerEndpoint string
-	IdentityEndpoint     string
-	BlockStorageEndpoint string
-	EnvoyEndpoint        string
+	// IdentityEndpoint is Keystone. VKE reaches it there and so do the nodes of every cluster: the first
+	// master is handed this address to authenticate the cluster's application credential at.
+	IdentityEndpoint string
+	// CatalogInterface is the endpoint interface read from the catalog: public (the default), internal
+	// or admin.
+	CatalogInterface string
+	// CatalogRegion picks the region when the catalog lists a service in more than one.
+	CatalogRegion string
 }
 
 type CloudflareConfig struct {

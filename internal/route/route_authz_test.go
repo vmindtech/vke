@@ -40,7 +40,7 @@ var publicRoutes = map[string]bool{
 // single-use bootstrap token VKE issued for it (X-Bootstrap-Token). A Keystone token is not a credential
 // there at all, so these routes answer 401 to one whoever it belongs to.
 var nodeTokenRoutes = map[string]bool{
-	"/api/v1/cluster/:cluster_id/bootstrap": true,
+	"/api/v1/node/bootstrap": true,
 }
 
 // identityStub answers every token check with err and fails the test if a rejected caller gets VKE to
@@ -157,8 +157,7 @@ func newRejectingApp(t *testing.T, identity *identityStub) (*fiber.App, *repomoc
 	}))
 	t.Cleanup(openstack.Close)
 	testutil.SetConfig(t, map[string]any{
-		"IDENTITY_ENDPOINT": openstack.URL, "COMPUTE_ENDPOINT": openstack.URL, "NETWORK_ENDPOINT": openstack.URL,
-		"LOAD_BALANCER_ENDPOINT": openstack.URL, "BLOCK_STORAGE_ENDPOINT": openstack.URL,
+		"IDENTITY_ENDPOINT":             openstack.URL,
 		"OPENSTACK_USER_OR_MEMBER_ROLE": "member", "VKE_ENCRYPTION_KEY": "route-test-key",
 	})
 
@@ -329,9 +328,9 @@ func TestRoutes_NodeBootstrapRefusesTokensItDidNotIssue(t *testing.T) {
 			identity := &identityStub{t: t, err: nil} // even a Keystone token that would be accepted elsewhere
 			app, secrets := newRejectingApp(t, identity)
 			// The lookup is the only thing allowed to happen; ConsumeBootstrapToken has no expectation.
-			secrets.EXPECT().GetBootstrapToken(gomock.Any(), "cid-1", gomock.Any()).Return(nil, gorm.ErrRecordNotFound).AnyTimes()
+			secrets.EXPECT().GetBootstrapTokenByHash(gomock.Any(), gomock.Any()).Return(nil, gorm.ErrRecordNotFound).AnyTimes()
 
-			req := httptest.NewRequest(http.MethodPost, "/api/v1/cluster/cid-1/bootstrap", nil)
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/node/bootstrap", nil)
 			req.Header.Set("X-Bootstrap-Token", bootstrapToken)
 			req.Header.Set("X-Auth-Token", "member-token")
 			resp, err := app.Test(req)

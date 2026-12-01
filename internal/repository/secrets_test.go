@@ -41,11 +41,13 @@ func TestSecretsRepository_BootstrapTokenStatements(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 
-	t.Run("lookup is scoped to the cluster, the hash and the expiry", func(t *testing.T) {
+	// The hash is the whole question: a node does not know its cluster, the row does.
+	t.Run("lookup is by the hash and the expiry", func(t *testing.T) {
 		db, rec := newDryRunDB(t)
-		_, _ = NewSecretsRepository(db).GetBootstrapToken(ctx, "cid-1", "abc123")
+		_, _ = NewSecretsRepository(db).GetBootstrapTokenByHash(ctx, "abc123")
 		assert.Contains(t, rec.last, "FROM `node_bootstrap_tokens`")
-		assert.Contains(t, rec.last, "cluster_uuid = 'cid-1' AND token_hash = 'abc123' AND expires_at > ")
+		assert.Contains(t, rec.last, "WHERE token_hash = 'abc123' AND expires_at > ")
+		assert.NotContains(t, rec.last, "cluster_uuid")
 	})
 
 	t.Run("consume is a hard delete of exactly that row", func(t *testing.T) {

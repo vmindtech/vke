@@ -3,6 +3,7 @@ package service
 import (
 	"encoding/base64"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -79,63 +80,56 @@ func TestCreateHTTPClient(t *testing.T) {
 	assert.NotNil(t, c.Transport)
 }
 
+// The whole script, so that anything added to it shows up here.
 func TestGenerateUserDataFromTemplate(t *testing.T) {
 	testutil.ChdirRepoRoot(t)
 
-	got, err := GenerateUserDataFromTemplate(
-		"true", "server", "10.0.0.5", "v1.28.3",
-		"demo-cluster", "cluster-uuid-1", "project-uuid-1", "https://vke.example.com",
-		"v1.0.0", "node-label", "taint-a", "https://auth.example.com",
-		"v1.28.0", "v0.2.0", "v0.3.0", "public-net-id", "one-time-token",
-	)
+	got, err := GenerateUserDataFromTemplate("https://vke.example.com/api/v1", "1.5.0", "one-time-token")
 	require.NoError(t, err)
-	args := strings.Fields(got)
-	for _, want := range []string{
-		"--initialize=true",
-		"--rke2AgentType=server",
-		"--serverAddress=10.0.0.5",
-		"--rke2ClusterName=demo-cluster",
-		"--rke2ClusterUUID=cluster-uuid-1",
-		"--rke2ClusterProjectUUID=project-uuid-1",
-		"--rke2AgentVKEAPIEndpoint=https://vke.example.com",
-		"--vkeCloudAuthURL=https://auth.example.com",
-		"--loadBalancerFloatingNetworkID=public-net-id",
-		"--bootstrapToken=one-time-token",
-	} {
-		assert.Contains(t, args, want)
-	}
+	assert.Equal(t, []string{
+		"#!/bin/bash",
+		"curl -fLO https://github.com/vmindtech/vke-agent/releases/download/v1.5.0/vke-agent_v1.5.0_linux_amd64.tar.gz",
+		"systemctl stop ufw",
+		"systemctl disable ufw",
+		"tar -xvf vke-agent_v1.5.0_linux_amd64.tar.gz",
+		"chmod +x vke-agent",
+		"./vke-agent --vkeAPIEndpoint=https://vke.example.com/api/v1 --bootstrapToken=one-time-token",
+	}, strings.Split(got, "\n"))
 }
 
-// The template has no flag that could carry a join token, a Keystone token or an application
-// credential: user data is readable from the metadata service for the life of the instance.
-func TestGenerateUserDataFromTemplate_HasNoPlaceForJoinSecrets(t *testing.T) {
+// User data is readable from the metadata service for the life of the instance, so the template has a
+// place for three values and no more. Nothing in it names the cluster or the node, and it has no flag
+// that could carry a join token, a Keystone token or an application credential.
+func TestGenerateUserDataFromTemplate_HasNoPlaceForAnythingElse(t *testing.T) {
 	testutil.ChdirRepoRoot(t)
 
 	template, err := os.ReadFile("scripts/rke2-init-sh.tpl")
 	require.NoError(t, err)
-	got, err := GenerateUserDataFromTemplate(
-		"true", "server", "10.0.0.5", "v1.28.3",
-		"demo-cluster", "cluster-uuid-1", "project-uuid-1", "https://vke.example.com",
-		"v1.0.0", "", "", "https://auth.example.com",
-		"v1.28.0", "v0.2.0", "v0.3.0", "public-net-id", "one-time-token",
-	)
+	matches := regexp.MustCompile(`\{\{\s*\.(\w+)\s*\}\}`).FindAllStringSubmatch(string(template), -1)
+	places := map[string]bool{}
+	for _, match := range matches {
+		places[match[1]] = true
+	}
+	assert.Equal(t, map[string]bool{"vkeAPIEndpoint": true, "vkeAgentVersion": true, "bootstrapToken": true}, places)
+	assert.Len(t, matches, strings.Count(string(template), "{{"), "every template action is one of the three values")
+
+	got, err := GenerateUserDataFromTemplate("https://vke.example.com", "1.5.0", "one-time-token")
 	require.NoError(t, err)
 	for _, text := range []string{string(template), got} {
-		for _, gone := range []string{"rke2Token", "AuthToken", "applicationCredential", "Secret"} {
+		for _, gone := range []string{
+			"rke2Token", "AuthToken", "applicationCredential", "Secret",
+			"luster", "roject", "initialize", "serverAddress", "tlsSan", "kubeversion", "Label", "Taint", "AuthURL", "FloatingNetwork",
+		} {
 			assert.NotContains(t, text, gone)
 		}
 	}
 }
 
-// A script without a bootstrap token would start a node that has no way to get its join secrets.
+// A script without a bootstrap token would start a node that has no way to learn what it is.
 func TestGenerateUserDataFromTemplate_RequiresBootstrapToken(t *testing.T) {
 	testutil.ChdirRepoRoot(t)
 
-	got, err := GenerateUserDataFromTemplate(
-		"false", "agent", "10.0.0.5", "v1.28.3",
-		"demo-cluster", "cluster-uuid-1", "", "https://vke.example.com",
-		"v1.0.0", "node-label", "", "", "", "", "", "public-net-id", "",
-	)
+	got, err := GenerateUserDataFromTemplate("https://vke.example.com", "1.5.0", "")
 	require.ErrorContains(t, err, "bootstrap token")
 	assert.Empty(t, got)
 }
@@ -146,9 +140,6 @@ func TestGenerateUserDataFromTemplate_MissingTemplate(t *testing.T) {
 	require.NoError(t, os.Chdir(t.TempDir()))
 	t.Cleanup(func() { _ = os.Chdir(wd) })
 
-	_, err = GenerateUserDataFromTemplate(
-		"true", "server", "a", "v", "c", "u", "p", "e",
-		"v", "l", "t", "u", "v", "v", "v", "n", "token",
-	)
+	_, err = GenerateUserDataFromTemplate("https://vke.example.com", "1.5.0", "token")
 	require.Error(t, err)
 }

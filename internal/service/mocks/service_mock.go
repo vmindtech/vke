@@ -272,18 +272,18 @@ func (mr *MockIClusterServiceMockRecorder) IssueDeleteCredential(ctx, authToken,
 }
 
 // RedeemNodeBootstrapToken mocks base method.
-func (m *MockIClusterService) RedeemNodeBootstrapToken(ctx context.Context, clusterID, token string) (resource.NodeBootstrapResponse, error) {
+func (m *MockIClusterService) RedeemNodeBootstrapToken(ctx context.Context, token string) (resource.NodeBootstrapResponse, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "RedeemNodeBootstrapToken", ctx, clusterID, token)
+	ret := m.ctrl.Call(m, "RedeemNodeBootstrapToken", ctx, token)
 	ret0, _ := ret[0].(resource.NodeBootstrapResponse)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // RedeemNodeBootstrapToken indicates an expected call of RedeemNodeBootstrapToken.
-func (mr *MockIClusterServiceMockRecorder) RedeemNodeBootstrapToken(ctx, clusterID, token any) *gomock.Call {
+func (mr *MockIClusterServiceMockRecorder) RedeemNodeBootstrapToken(ctx, token any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RedeemNodeBootstrapToken", reflect.TypeOf((*MockIClusterService)(nil).RedeemNodeBootstrapToken), ctx, clusterID, token)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RedeemNodeBootstrapToken", reflect.TypeOf((*MockIClusterService)(nil).RedeemNodeBootstrapToken), ctx, token)
 }
 
 // RevokeClusterCredentials mocks base method.

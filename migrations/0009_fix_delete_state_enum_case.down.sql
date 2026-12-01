@@ -1,0 +1,2 @@
+-- Nothing to undo. The migration cannot tell whether the column was in lower case before it ran, and putting
+-- the lower-case list back would break cluster deletion.

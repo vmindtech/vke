@@ -930,19 +930,19 @@ func (mr *MockISecretsRepositoryMockRecorder) DeleteSecrets(ctx, clusterUUID any
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteSecrets", reflect.TypeOf((*MockISecretsRepository)(nil).DeleteSecrets), varargs...)
 }
 
-// GetBootstrapToken mocks base method.
-func (m *MockISecretsRepository) GetBootstrapToken(ctx context.Context, clusterUUID, tokenHash string) (*model.NodeBootstrapToken, error) {
+// GetBootstrapTokenByHash mocks base method.
+func (m *MockISecretsRepository) GetBootstrapTokenByHash(ctx context.Context, tokenHash string) (*model.NodeBootstrapToken, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GetBootstrapToken", ctx, clusterUUID, tokenHash)
+	ret := m.ctrl.Call(m, "GetBootstrapTokenByHash", ctx, tokenHash)
 	ret0, _ := ret[0].(*model.NodeBootstrapToken)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
-// GetBootstrapToken indicates an expected call of GetBootstrapToken.
-func (mr *MockISecretsRepositoryMockRecorder) GetBootstrapToken(ctx, clusterUUID, tokenHash any) *gomock.Call {
+// GetBootstrapTokenByHash indicates an expected call of GetBootstrapTokenByHash.
+func (mr *MockISecretsRepositoryMockRecorder) GetBootstrapTokenByHash(ctx, tokenHash any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetBootstrapToken", reflect.TypeOf((*MockISecretsRepository)(nil).GetBootstrapToken), ctx, clusterUUID, tokenHash)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetBootstrapTokenByHash", reflect.TypeOf((*MockISecretsRepository)(nil).GetBootstrapTokenByHash), ctx, tokenHash)
 }
 
 // GetSecret mocks base method.

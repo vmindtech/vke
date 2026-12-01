@@ -87,7 +87,7 @@ func loadWebConfig() WebConfig {
 		Port:     viper.GetString("PORT"),
 		Env:      viper.GetString("ENV"),
 		Version:  viper.GetString("VERSION"),
-		Endpoint: viper.GetString("ENDPOINT"),
+		Endpoint: viper.GetString("VKE_API_ENDPOINT"),
 	}
 }
 
@@ -149,12 +149,9 @@ func loadEncryptionConfig() EncryptionConfig {
 
 func loadAPIEndpointsConfig() APIEndpointsConfig {
 	return APIEndpointsConfig{
-		ComputeEndpoint:      viper.GetString("COMPUTE_ENDPOINT"),
-		NetworkEndpoint:      viper.GetString("NETWORK_ENDPOINT"),
-		LoadBalancerEndpoint: viper.GetString("LOAD_BALANCER_ENDPOINT"),
-		IdentityEndpoint:     viper.GetString("IDENTITY_ENDPOINT"),
-		BlockStorageEndpoint: viper.GetString("BLOCK_STORAGE_ENDPOINT"),
-		EnvoyEndpoint:        viper.GetString("ENVOY_ENDPOINT"),
+		IdentityEndpoint: viper.GetString("IDENTITY_ENDPOINT"),
+		CatalogInterface: viper.GetString("OPENSTACK_ENDPOINT_INTERFACE"),
+		CatalogRegion:    viper.GetString("OPENSTACK_REGION"),
 	}
 }
 
@@ -220,12 +217,9 @@ func (c *configureManager) GetPublicNetworkIDConfig() PublicNetworkID {
 
 func (c *configureManager) GetEndpointsConfig() APIEndpointsConfig {
 	return APIEndpointsConfig{
-		ComputeEndpoint:      viper.GetString("COMPUTE_ENDPOINT"),
-		NetworkEndpoint:      viper.GetString("NETWORK_ENDPOINT"),
-		LoadBalancerEndpoint: viper.GetString("LOAD_BALANCER_ENDPOINT"),
-		IdentityEndpoint:     viper.GetString("IDENTITY_ENDPOINT"),
-		BlockStorageEndpoint: viper.GetString("BLOCK_STORAGE_ENDPOINT"),
-		EnvoyEndpoint:        viper.GetString("ENVOY_ENDPOINT"),
+		IdentityEndpoint: viper.GetString("IDENTITY_ENDPOINT"),
+		CatalogInterface: viper.GetString("OPENSTACK_ENDPOINT_INTERFACE"),
+		CatalogRegion:    viper.GetString("OPENSTACK_REGION"),
 	}
 }
 

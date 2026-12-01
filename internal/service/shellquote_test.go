@@ -114,51 +114,32 @@ func TestShellQuote_BashReadsTheValueBackUnchanged(t *testing.T) {
 	}
 }
 
-func renderInitScript(t *testing.T, clusterName, kubeVersion, labels, taints string) string {
+func renderInitScript(t *testing.T, vkeAPIEndpoint, vkeAgentVersion string) string {
 	t.Helper()
 	testutil.ChdirRepoRoot(t)
-	script, err := GenerateUserDataFromTemplate(
-		"true", "server", "10.0.0.5", kubeVersion,
-		clusterName, "cluster-uuid-1", "project-uuid-1", "https://vke.example.com/api/v1",
-		"1.3.6", labels, taints, "https://auth.example.com/v3/",
-		"3.0.0", "1.36.0", "0.9.0", "public-net-id",
-		"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-	)
+	script, err := GenerateUserDataFromTemplate(vkeAPIEndpoint, vkeAgentVersion,
+		"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
 	require.NoError(t, err)
 	return script
 }
 
-// For the values real requests carry, quoting changes nothing: no quote appears in the script and each
-// flag reads as it always did.
-func TestGenerateUserDataFromTemplate_OrdinaryValuesRenderAsBefore(t *testing.T) {
-	script := renderInitScript(t, "demo-cluster", "v1.30.4+rke2r1", "nodegroup-name=wg-1,env=prod", "dedicated=gpu:NoSchedule")
+// For the values a deployment has, quoting changes nothing: no quote appears in the script.
+func TestGenerateUserDataFromTemplate_OrdinaryValuesRenderUnquoted(t *testing.T) {
+	script := renderInitScript(t, "https://vke.example.com/api/v1", "1.3.6")
 
 	assert.NotContains(t, script, "'")
-	args := strings.Fields(script)
-	for _, want := range []string{
-		"--initialize=true",
-		"--rke2AgentType=server",
-		"--serverAddress=10.0.0.5",
-		"--tlsSan=10.0.0.5",
-		"--kubeversion=v1.30.4+rke2r1",
-		"--rke2ClusterName=demo-cluster",
-		"--rke2ClusterUUID=cluster-uuid-1",
-		"--rke2ClusterProjectUUID=project-uuid-1",
-		"--rke2AgentVKEAPIEndpoint=https://vke.example.com/api/v1",
-		"--rke2NodeLabel=nodegroup-name=wg-1,env=prod",
-		"--rke2NodeTaints=dedicated=gpu:NoSchedule",
-		"--vkeCloudAuthURL=https://auth.example.com/v3/",
+	lines := strings.Split(script, "\n")
+	assert.Equal(t, []string{
+		"./vke-agent",
+		"--vkeAPIEndpoint=https://vke.example.com/api/v1",
 		"--bootstrapToken=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-		"--loadBalancerFloatingNetworkID=public-net-id",
-	} {
-		assert.Contains(t, args, want)
-	}
+	}, strings.Fields(lines[len(lines)-1]))
 }
 
 // The agent is downloaded and then run as root, so the download has to verify the server's certificate
 // (no -k / --insecure) and has to fail on an HTTP error instead of saving the error page (-f).
 func TestGenerateUserDataFromTemplate_AgentDownloadVerifiesTLS(t *testing.T) {
-	script := renderInitScript(t, "demo-cluster", "v1.30.4+rke2r1", "", "")
+	script := renderInitScript(t, "https://vke.example.com/api/v1", "1.3.6")
 
 	var download string
 	for _, line := range strings.Split(script, "\n") {
@@ -174,14 +155,16 @@ func TestGenerateUserDataFromTemplate_AgentDownloadVerifiesTLS(t *testing.T) {
 	}
 }
 
-// The init script runs as root on the new node. A cluster name, Kubernetes version, label or taint
-// from an API request must reach vke-agent as the value of its flag and must never run as a command.
+// The init script runs as root on the new node. Nothing from an API request is written into it any more:
+// a cluster name, version, label or taint reaches the node as JSON over HTTPS. The two values that are
+// written, besides the token, come from VKE's own configuration, and they are quoted all the same.
 //
-// The rendered vke-agent line is given to bash with vke-agent replaced by a function that prints its
-// arguments, and every hostile value carries a command that would create a marker file.
-func TestGenerateUserDataFromTemplate_RequestValuesCannotRunCommands(t *testing.T) {
+// The whole script is given to bash with every command replaced by a function that records its
+// arguments, and both values carry a command that would create a marker file.
+func TestGenerateUserDataFromTemplate_ValuesCannotRunCommands(t *testing.T) {
 	bash := requireBash(t)
 	marker := filepath.Join(t.TempDir(), "injected")
+	const token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 	for _, tt := range []struct{ name, attack string }{
 		{"command separator", "x; touch " + marker},
@@ -191,31 +174,22 @@ func TestGenerateUserDataFromTemplate_RequestValuesCannotRunCommands(t *testing.
 		{"backticks", "`touch " + marker + "`"},
 		{"closing a quote", "x' ; touch " + marker + " ; '"},
 		{"pipe", "x | touch " + marker},
-		{"extra flag", "x --rke2AgentVKEAPIEndpoint=https://attacker.example.com"},
+		{"extra flag", "x --bootstrapToken=attacker"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			attack := tt.attack
-			// The cluster name can be any text. A version that is not shaped like one, and a label or
-			// taint with a line break, never get as far as the script (see node_values_test.go), so
-			// those fields carry the attack only where it would be let through.
-			const version = "v1.30.4+rke2r1"
-			labels, taints := attack, attack
-			if !safeNodeValues(attack) {
-				labels, taints = "nodegroup-name=wg-1", "dedicated=gpu:NoSchedule"
-			}
-			script := renderInitScript(t, attack, version, labels, taints)
+			script := renderInitScript(t, attack, attack)
+			body, isScript := strings.CutPrefix(script, "#!/bin/bash\n")
+			require.True(t, isScript)
+			require.Equal(t, 1, strings.Count(body, "./vke-agent "))
 
-			var agentLine string
-			for _, line := range strings.SplitAfter(script, "\n") {
-				if strings.HasPrefix(line, "./vke-agent ") {
-					// A value with a newline spans lines; everything from here on is the command.
-					agentLine = script[strings.Index(script, line):]
-					break
-				}
-			}
-			require.NotEmpty(t, agentLine)
-
-			harness := "vke_agent() { printf '%s\\0' \"$@\"; }\n" + strings.Replace(agentLine, "./vke-agent ", "vke_agent ", 1)
+			harness := `record() { printf '%s\0' "$@"; printf '\036'; }
+curl() { record curl "$@"; }
+systemctl() { record systemctl "$@"; }
+tar() { record tar "$@"; }
+chmod() { record chmod "$@"; }
+vke_agent() { record vke-agent "$@"; }
+` + strings.Replace(body, "./vke-agent ", "vke_agent ", 1)
 			var stdout, stderr bytes.Buffer
 			cmd := exec.Command(bash, "-c", harness)
 			// If quoting ever breaks, the injected commands run here and not in the repository.
@@ -226,19 +200,19 @@ func TestGenerateUserDataFromTemplate_RequestValuesCannotRunCommands(t *testing.
 			_, err := os.Stat(marker)
 			require.True(t, os.IsNotExist(err), "the value ran as a command")
 
-			args := strings.Split(strings.TrimSuffix(stdout.String(), "\x00"), "\x00")
-			for _, want := range []string{
-				"--rke2ClusterName=" + attack,
-				"--kubeversion=" + version,
-				"--rke2NodeLabel=" + labels,
-				"--rke2NodeTaints=" + taints,
-				// Flags that follow the hostile values keep their own, single value.
-				"--rke2AgentVKEAPIEndpoint=https://vke.example.com/api/v1",
-				"--loadBalancerFloatingNetworkID=public-net-id",
-			} {
-				assert.Contains(t, args, want)
+			var commands [][]string
+			for _, recorded := range strings.Split(strings.TrimSuffix(stdout.String(), "\x1e"), "\x1e") {
+				commands = append(commands, strings.Split(strings.TrimSuffix(recorded, "\x00"), "\x00"))
 			}
-			assert.Len(t, args, 17, "every flag is one argument and nothing was added")
+			// Every value is one argument of the command it was written for, and nothing else ran.
+			assert.Equal(t, [][]string{
+				{"curl", "-fLO", "https://github.com/vmindtech/vke-agent/releases/download/v" + attack + "/vke-agent_v" + attack + "_linux_amd64.tar.gz"},
+				{"systemctl", "stop", "ufw"},
+				{"systemctl", "disable", "ufw"},
+				{"tar", "-xvf", "vke-agent_v" + attack + "_linux_amd64.tar.gz"},
+				{"chmod", "+x", "vke-agent"},
+				{"vke-agent", "--vkeAPIEndpoint=" + attack, "--bootstrapToken=" + token},
+			}, commands)
 		})
 	}
 }
