@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/spf13/viper"
 	"golang.org/x/text/language"
@@ -28,6 +29,8 @@ type IConfigureManager interface {
 	GetVkeAgentConfig() VkeAgentConfig
 	GetOpenstackRolesConfig() OpenStackRolesConfig
 	GetLogstashConfig() LogstashConfig
+	GetCredentialConfig() CredentialConfig
+	GetNodeBootstrapConfig() NodeBootstrapConfig
 }
 
 type configureManager struct {
@@ -84,7 +87,7 @@ func loadWebConfig() WebConfig {
 		Port:     viper.GetString("PORT"),
 		Env:      viper.GetString("ENV"),
 		Version:  viper.GetString("VERSION"),
-		Endpoint: viper.GetString("ENDPOINT"),
+		Endpoint: viper.GetString("VKE_API_ENDPOINT"),
 	}
 }
 
@@ -146,12 +149,9 @@ func loadEncryptionConfig() EncryptionConfig {
 
 func loadAPIEndpointsConfig() APIEndpointsConfig {
 	return APIEndpointsConfig{
-		ComputeEndpoint:      viper.GetString("COMPUTE_ENDPOINT"),
-		NetworkEndpoint:      viper.GetString("NETWORK_ENDPOINT"),
-		LoadBalancerEndpoint: viper.GetString("LOAD_BALANCER_ENDPOINT"),
-		IdentityEndpoint:     viper.GetString("IDENTITY_ENDPOINT"),
-		BlockStorageEndpoint: viper.GetString("BLOCK_STORAGE_ENDPOINT"),
-		EnvoyEndpoint:        viper.GetString("ENVOY_ENDPOINT"),
+		IdentityEndpoint: viper.GetString("IDENTITY_ENDPOINT"),
+		CatalogInterface: viper.GetString("OPENSTACK_ENDPOINT_INTERFACE"),
+		CatalogRegion:    viper.GetString("OPENSTACK_REGION"),
 	}
 }
 
@@ -217,12 +217,9 @@ func (c *configureManager) GetPublicNetworkIDConfig() PublicNetworkID {
 
 func (c *configureManager) GetEndpointsConfig() APIEndpointsConfig {
 	return APIEndpointsConfig{
-		ComputeEndpoint:      viper.GetString("COMPUTE_ENDPOINT"),
-		NetworkEndpoint:      viper.GetString("NETWORK_ENDPOINT"),
-		LoadBalancerEndpoint: viper.GetString("LOAD_BALANCER_ENDPOINT"),
-		IdentityEndpoint:     viper.GetString("IDENTITY_ENDPOINT"),
-		BlockStorageEndpoint: viper.GetString("BLOCK_STORAGE_ENDPOINT"),
-		EnvoyEndpoint:        viper.GetString("ENVOY_ENDPOINT"),
+		IdentityEndpoint: viper.GetString("IDENTITY_ENDPOINT"),
+		CatalogInterface: viper.GetString("OPENSTACK_ENDPOINT_INTERFACE"),
+		CatalogRegion:    viper.GetString("OPENSTACK_REGION"),
 	}
 }
 
@@ -251,4 +248,41 @@ func (c *configureManager) GetOpenstackRolesConfig() OpenStackRolesConfig {
 
 func (c *configureManager) GetLogstashConfig() LogstashConfig {
 	return c.LogstashConfig
+}
+
+const (
+	defaultProvisionCredentialTTLHours = 6
+	defaultDeleteCredentialTTLHours    = 48
+)
+
+// GetCredentialConfig reads the TTLs on every call (like the endpoint getters) so tests and config
+// reloads take effect; unset or non-positive values fall back to the defaults.
+func (c *configureManager) GetCredentialConfig() CredentialConfig {
+	return CredentialConfig{
+		ProvisionTTL: hoursOrDefault("PROVISION_CREDENTIAL_TTL_HOURS", defaultProvisionCredentialTTLHours),
+		DeleteTTL:    hoursOrDefault("DELETE_CREDENTIAL_TTL_HOURS", defaultDeleteCredentialTTLHours),
+
+		RequireKubeconfigPublicKey: viper.GetBool("KUBECONFIG_REQUIRE_PUBLIC_KEY"),
+	}
+}
+
+const defaultNodeBootstrapTokenTTLMinutes = 30
+
+// GetNodeBootstrapConfig is read on every call, like GetCredentialConfig.
+func (c *configureManager) GetNodeBootstrapConfig() NodeBootstrapConfig {
+	minutes := viper.GetInt("NODE_BOOTSTRAP_TOKEN_TTL_MINUTES")
+	if minutes <= 0 {
+		minutes = defaultNodeBootstrapTokenTTLMinutes
+	}
+	return NodeBootstrapConfig{
+		TokenTTL: time.Duration(minutes) * time.Minute,
+	}
+}
+
+func hoursOrDefault(key string, def int) time.Duration {
+	h := viper.GetInt(key)
+	if h <= 0 {
+		h = def
+	}
+	return time.Duration(h) * time.Hour
 }

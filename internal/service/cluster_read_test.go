@@ -62,15 +62,14 @@ func TestGetCluster_RepositoryError(t *testing.T) {
 	require.ErrorIs(t, err, boom)
 }
 
-func TestGetCluster_NotFoundReturnsEmptyWithoutError(t *testing.T) {
+// A missing cluster is an error, never an empty cluster returned without authorization.
+func TestGetCluster_NotFoundIsAnError(t *testing.T) {
 	svc, m := newClusterServiceForTest(t)
 
-	// KNOWN BUG: a missing cluster yields an empty response with a nil error,
-	// so callers cannot distinguish "not found" from an empty cluster.
 	m.clusters.EXPECT().GetClusterByUUID(gomock.Any(), "cid-1").Return(nil, nil)
 
 	got, err := svc.GetCluster(context.Background(), "tok", "cid-1")
-	require.NoError(t, err)
+	require.ErrorContains(t, err, "failed to get cluster")
 	assert.Equal(t, resource.GetClusterResponse{}, got)
 }
 
@@ -99,16 +98,25 @@ func TestGetKubeConfig_Success(t *testing.T) {
 	assert.Equal(t, "a2NmZw==", got.KubeConfig)
 }
 
-func TestGetKubeConfig_NotFoundReturnsNilError(t *testing.T) {
-	svc, m := newClusterServiceForTest(t)
+// The handler serves whatever a nil error comes with as a file, so a missing cluster, and a cluster
+// without a project, have to be errors: both are decided before the caller is authorized.
+func TestGetKubeConfig_NotFoundIsAnError(t *testing.T) {
+	for _, missing := range []string{"cluster", "project"} {
+		t.Run(missing, func(t *testing.T) {
+			svc, m := newClusterServiceForTest(t)
 
-	// KNOWN BUG: the nil-cluster branch returns `err`, which is nil at that
-	// point, so a missing cluster produces an empty response with no error.
-	m.clusters.EXPECT().GetClusterByUUID(gomock.Any(), "cid-1").Return(nil, nil)
+			var cluster *model.Cluster
+			if missing == "project" {
+				cluster = readTestCluster()
+				cluster.ClusterProjectUUID = ""
+			}
+			m.clusters.EXPECT().GetClusterByUUID(gomock.Any(), "cid-1").Return(cluster, nil)
 
-	got, err := svc.GetKubeConfig(context.Background(), "tok", "cid-1")
-	require.NoError(t, err)
-	assert.Equal(t, resource.GetKubeConfigResponse{}, got)
+			got, err := svc.GetKubeConfig(context.Background(), "tok", "cid-1")
+			require.ErrorContains(t, err, "failed to get cluster")
+			assert.Equal(t, resource.GetKubeConfigResponse{}, got)
+		})
+	}
 }
 
 func TestGetKubeConfig_KubeconfigLookupError(t *testing.T) {
@@ -151,24 +159,31 @@ func TestGetClusterErrors_AuthFailure(t *testing.T) {
 	require.ErrorIs(t, err, boom)
 }
 
-func TestCreateKubeConfig_EmptyClusterID(t *testing.T) {
-	svc, m := newClusterServiceForTest(t)
-
-	logged := expectClusterErrorLogged(m)
-	_, err := svc.CreateKubeConfig(context.Background(), "tok", requestCreateKubeconfig(""))
-	require.ErrorContains(t, err, "failed to get cluster")
-	waitClusterErrorLogged(t, logged)
+// waitForNoClusterErrorLogged gives logClusterError, which writes from a goroutine, time to run. The
+// mocks are strict: without a CreateError expectation a write to the errors table fails the test, and
+// waiting makes that failure land in the test that caused it instead of after it has returned.
+func waitForNoClusterErrorLogged() {
+	time.Sleep(50 * time.Millisecond)
 }
 
-func TestCreateKubeConfig_AuthFailure(t *testing.T) {
+// A request without a cluster ID needs no token at all, so its failure is not recorded in the errors table.
+func TestCreateKubeConfig_EmptyClusterIDIsNotRecorded(t *testing.T) {
+	svc, _ := newClusterServiceForTest(t)
+
+	_, err := svc.CreateKubeConfig(context.Background(), "tok", requestCreateKubeconfig(""))
+	require.ErrorContains(t, err, "failed to get cluster")
+	waitForNoClusterErrorLogged()
+}
+
+// A caller who is not authorized for the cluster's project cannot put an entry into its error list.
+func TestCreateKubeConfig_AuthFailureIsNotRecorded(t *testing.T) {
 	svc, m := newClusterServiceForTest(t)
 
-	m.clusters.EXPECT().GetClusterByUUID(gomock.Any(), "cid-1").Return(readTestCluster(), nil)
+	m.clusters.EXPECT().GetClusterByUUID(gomock.Any(), "cid-1").Return(pushTestCluster(), nil)
 	boom := errors.New("keystone 401")
-	m.identity.EXPECT().CheckAuthToken(gomock.Any(), "tok", "proj-1").Return(boom)
-	logged := expectClusterErrorLogged(m)
+	m.identity.EXPECT().CheckClusterCredentialToken(gomock.Any(), "tok", "proj-1", pushCredential).Return(boom)
 
 	_, err := svc.CreateKubeConfig(context.Background(), "tok", requestCreateKubeconfig("cid-1"))
 	require.ErrorIs(t, err, boom)
-	waitClusterErrorLogged(t, logged)
+	waitForNoClusterErrorLogged()
 }

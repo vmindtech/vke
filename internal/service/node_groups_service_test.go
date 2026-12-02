@@ -27,6 +27,7 @@ type nodeGroupsServiceMocks struct {
 	nodeGroups *repomocks.MockINodeGroupsRepository
 	resources  *repomocks.MockIResourcesRepository
 	audit      *repomocks.MockIAuditLogRepository
+	secrets    *repomocks.MockISecretsRepository
 }
 
 func newNodeGroupsServiceForTest(t *testing.T) (*nodeGroupsService, *nodeGroupsServiceMocks) {
@@ -36,11 +37,13 @@ func newNodeGroupsServiceForTest(t *testing.T) (*nodeGroupsService, *nodeGroupsS
 		identity: NewMockIIdentityService(ctrl), compute: NewMockIComputeService(ctrl), network: NewMockINetworkService(ctrl),
 		repo: repomocks.NewMockIRepository(ctrl), clusters: repomocks.NewMockIClusterRepository(ctrl),
 		nodeGroups: repomocks.NewMockINodeGroupsRepository(ctrl), resources: repomocks.NewMockIResourcesRepository(ctrl), audit: repomocks.NewMockIAuditLogRepository(ctrl),
+		secrets: repomocks.NewMockISecretsRepository(ctrl),
 	}
 	m.repo.EXPECT().Cluster().Return(m.clusters).AnyTimes()
 	m.repo.EXPECT().NodeGroups().Return(m.nodeGroups).AnyTimes()
 	m.repo.EXPECT().Resources().Return(m.resources).AnyTimes()
 	m.repo.EXPECT().AuditLog().Return(m.audit).AnyTimes()
+	m.repo.EXPECT().Secrets().Return(m.secrets).AnyTimes()
 	return NewNodeGroupsService(testutil.NopLogger(), m.repo, m.identity, m.compute, m.network).(*nodeGroupsService), m
 }
 

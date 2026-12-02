@@ -16,6 +16,9 @@ type IClusterRepository interface {
 	UpdateCluster(ctx context.Context, cluster *model.Cluster) error
 	DeleteUpdateCluster(ctx context.Context, cluster *model.Cluster, clusterUUID string) error
 	ClearLoadbalancerUUIDIfMatches(ctx context.Context, clusterUUID, loadBalancerUUID string) error
+	// ClearApplicationCredentialSecret drops the legacy stored credential secret (clusters created before
+	// secrets moved to cluster_secrets); new clusters never populate the column.
+	ClearApplicationCredentialSecret(ctx context.Context, clusterUUID string) error
 }
 
 type ClusterRepository struct {
@@ -121,5 +124,15 @@ func (c *ClusterRepository) ClearLoadbalancerUUIDIfMatches(ctx context.Context, 
 		Model(&model.Cluster{}).
 		Where("cluster_uuid = ? AND cluster_loadbalancer_uuid = ?", clusterUUID, loadBalancerUUID).
 		Update("cluster_loadbalancer_uuid", "").
+		Error
+}
+
+func (c *ClusterRepository) ClearApplicationCredentialSecret(ctx context.Context, clusterUUID string) error {
+	return c.mysqlInstance.
+		Database().
+		WithContext(ctx).
+		Model(&model.Cluster{}).
+		Where("cluster_uuid = ?", clusterUUID).
+		Update("application_credential_secret_enc", nil).
 		Error
 }

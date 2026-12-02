@@ -27,6 +27,10 @@ type application struct {
 
 func initApplication(a *application) *fiber.App {
 	app := fiber.New(fiber.Config{
+		// Values read from a request (URL parameters, headers, form fields) stay valid after the handler
+		// returns. Without this they are views into a buffer the next request overwrites, so anything
+		// that outlives the handler, such as a goroutine, would read another request's data.
+		Immutable: true,
 		// Override default error handler - Internal server err
 		ErrorHandler: func(c *fiber.Ctx, err error) error {
 			errBag := utils.ErrorBag{Code: utils.UnexpectedErrCode, Message: utils.UnexpectedMsg}

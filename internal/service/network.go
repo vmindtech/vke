@@ -6,14 +6,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
-	"net/http/httputil"
 	"net/url"
 	"strings"
 
 	"github.com/sirupsen/logrus"
-	"github.com/vmindtech/vke/config"
 	"github.com/vmindtech/vke/internal/dto/request"
 	"github.com/vmindtech/vke/internal/dto/resource"
 	"github.com/vmindtech/vke/pkg/constants"
@@ -41,17 +38,23 @@ type INetworkService interface {
 
 type networkService struct {
 	logger *logrus.Logger
+	// client carries the same timeout as the other OpenStack clients. Every call used to build a bare
+	// http.Client, which has none, so a Neutron endpoint that stopped answering held the calling API
+	// request or worker job open for good.
+	client http.Client
 }
 
 func NewNetworkService(logger *logrus.Logger) INetworkService {
 	return &networkService{
 		logger: logger,
+		// The default transport is kept, as those bare clients used it; only the timeout is new.
+		client: http.Client{Timeout: openStackRequestTimeout},
 	}
 }
 
 func (ns *networkService) ListSubnetByName(ctx context.Context, subnetName, authToken string) (resource.ListSubnetByNameResponse, error) {
 	token := strings.Clone(authToken)
-	r, err := http.NewRequest("GET", fmt.Sprintf("%s/%s?name=%s", config.GlobalConfig.GetEndpointsConfig().NetworkEndpoint, constants.SubnetsPath, subnetName), nil)
+	r, err := newOpenStackRequest(authToken, openStackNetwork, "GET", fmt.Sprintf("%s?name=%s", constants.SubnetsPath, subnetName), nil)
 	if err != nil {
 		ns.logger.WithError(err).Error("failed to create request")
 		return resource.ListSubnetByNameResponse{}, err
@@ -60,8 +63,7 @@ func (ns *networkService) ListSubnetByName(ctx context.Context, subnetName, auth
 	r.Header.Add("X-Auth-Token", token)
 	r.Header.Add("Content-Type", "application/json")
 
-	client := &http.Client{}
-	resp, err := client.Do(r)
+	resp, err := ns.client.Do(r)
 	if err != nil {
 		ns.logger.WithError(err).Error("failed to send request")
 		return resource.ListSubnetByNameResponse{}, err
@@ -89,7 +91,7 @@ func (ns *networkService) ListSubnetByName(ctx context.Context, subnetName, auth
 
 func (ns *networkService) GetNetworkID(ctx context.Context, authToken, subnetID string) (resource.GetNetworkIdResponse, error) {
 	token := strings.Clone(authToken)
-	r, err := http.NewRequest("GET", fmt.Sprintf("%s/%s/%s", config.GlobalConfig.GetEndpointsConfig().NetworkEndpoint, constants.SubnetsPath, subnetID), nil)
+	r, err := newOpenStackRequest(authToken, openStackNetwork, "GET", fmt.Sprintf("%s/%s", constants.SubnetsPath, subnetID), nil)
 	if err != nil {
 		ns.logger.WithError(err).Error("failed to create request")
 		return resource.GetNetworkIdResponse{}, err
@@ -98,8 +100,7 @@ func (ns *networkService) GetNetworkID(ctx context.Context, authToken, subnetID 
 	r.Header.Add("X-Auth-Token", token)
 	r.Header.Add("Content-Type", "application/json")
 
-	client := &http.Client{}
-	resp, err := client.Do(r)
+	resp, err := ns.client.Do(r)
 	if err != nil {
 		ns.logger.WithError(err).Error("failed to send request")
 		return resource.GetNetworkIdResponse{}, err
@@ -132,7 +133,7 @@ func (ns *networkService) CreateSecurityGroup(ctx context.Context, authToken str
 		ns.logger.WithError(err).Error("failed to marshal request")
 		return resource.CreateSecurityGroupResponse{}, err
 	}
-	r, err := http.NewRequest("POST", fmt.Sprintf("%s/%s", config.GlobalConfig.GetEndpointsConfig().NetworkEndpoint, constants.SecurityGroupPath), bytes.NewBuffer(data))
+	r, err := newOpenStackRequest(authToken, openStackNetwork, "POST", constants.SecurityGroupPath, bytes.NewBuffer(data))
 	if err != nil {
 		ns.logger.WithError(err).Error("failed to create request")
 		return resource.CreateSecurityGroupResponse{}, err
@@ -141,8 +142,7 @@ func (ns *networkService) CreateSecurityGroup(ctx context.Context, authToken str
 	r.Header.Add("X-Auth-Token", token)
 	r.Header.Add("Content-Type", "application/json")
 
-	client := &http.Client{}
-	resp, err := client.Do(r)
+	resp, err := ns.client.Do(r)
 	if err != nil {
 		ns.logger.WithError(err).Error("failed to send request")
 		return resource.CreateSecurityGroupResponse{}, err
@@ -170,7 +170,7 @@ func (ns *networkService) CreateSecurityGroup(ctx context.Context, authToken str
 
 func (ns *networkService) GetNetworkPort(ctx context.Context, authToken, portID string) (resource.CreateNetworkPortResponse, error) {
 	token := strings.Clone(authToken)
-	r, err := http.NewRequest("GET", fmt.Sprintf("%s/%s/%s", config.GlobalConfig.GetEndpointsConfig().NetworkEndpoint, constants.NetworkPort, portID), nil)
+	r, err := newOpenStackRequest(authToken, openStackNetwork, "GET", fmt.Sprintf("%s/%s", constants.NetworkPort, portID), nil)
 	if err != nil {
 		return resource.CreateNetworkPortResponse{}, err
 	}
@@ -178,16 +178,14 @@ func (ns *networkService) GetNetworkPort(ctx context.Context, authToken, portID 
 	r.Header.Add("X-Auth-Token", token)
 	r.Header.Add("Content-Type", "application/json")
 
-	client := &http.Client{}
-	resp, err := client.Do(r)
+	resp, err := ns.client.Do(r)
 	if err != nil {
 		return resource.CreateNetworkPortResponse{}, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(resp.Body)
-		return resource.CreateNetworkPortResponse{}, fmt.Errorf("failed to get network port, status code: %v, body: %v", resp.StatusCode, string(b))
+		return resource.CreateNetworkPortResponse{}, fmt.Errorf("failed to get network port, status code: %v, body: %v", resp.StatusCode, errorResponseBody(resp))
 	}
 
 	var out resource.CreateNetworkPortResponse
@@ -204,7 +202,7 @@ func (ns *networkService) CreateNetworkPort(ctx context.Context, authToken strin
 		ns.logger.WithError(err).Error("failed to marshal request")
 		return resource.CreateNetworkPortResponse{}, err
 	}
-	r, err := http.NewRequest("POST", fmt.Sprintf("%s/%s", config.GlobalConfig.GetEndpointsConfig().NetworkEndpoint, constants.NetworkPort), bytes.NewBuffer(data))
+	r, err := newOpenStackRequest(authToken, openStackNetwork, "POST", constants.NetworkPort, bytes.NewBuffer(data))
 	if err != nil {
 		ns.logger.WithError(err).Error("failed to create request")
 		return resource.CreateNetworkPortResponse{}, err
@@ -213,8 +211,7 @@ func (ns *networkService) CreateNetworkPort(ctx context.Context, authToken strin
 	r.Header.Add("X-Auth-Token", token)
 	r.Header.Add("Content-Type", "application/json")
 
-	client := &http.Client{}
-	resp, err := client.Do(r)
+	resp, err := ns.client.Do(r)
 	if err != nil {
 		ns.logger.WithError(err).Error("failed to send request")
 		return resource.CreateNetworkPortResponse{}, err
@@ -247,7 +244,7 @@ func (ns *networkService) CreateSecurityGroupRuleForIP(ctx context.Context, auth
 		ns.logger.WithError(err).Error("failed to marshal request")
 		return err
 	}
-	r, err := http.NewRequest("POST", fmt.Sprintf("%s/%s", config.GlobalConfig.GetEndpointsConfig().NetworkEndpoint, constants.SecurityGroupRulesPath), bytes.NewBuffer(data))
+	r, err := newOpenStackRequest(authToken, openStackNetwork, "POST", constants.SecurityGroupRulesPath, bytes.NewBuffer(data))
 	if err != nil {
 		ns.logger.WithError(err).Error("failed to create request")
 		return err
@@ -256,8 +253,7 @@ func (ns *networkService) CreateSecurityGroupRuleForIP(ctx context.Context, auth
 	r.Header.Add("X-Auth-Token", token)
 	r.Header.Add("Content-Type", "application/json")
 
-	client := &http.Client{}
-	resp, err := client.Do(r)
+	resp, err := ns.client.Do(r)
 	if err != nil {
 		ns.logger.WithError(err).Error("failed to send request")
 		return err
@@ -265,16 +261,12 @@ func (ns *networkService) CreateSecurityGroupRuleForIP(ctx context.Context, auth
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusCreated {
-		b, err := httputil.DumpResponse(resp, true)
-		if err != nil {
-			log.Fatalln(err)
-		}
-
+		body := errorResponseBody(resp)
 		ns.logger.WithFields(logrus.Fields{
 			"status_code": resp.StatusCode,
-			"error_msg":   string(b),
+			"error_msg":   body,
 		}).Error("failed to create security group rule")
-		return fmt.Errorf("failed to create security group rule, status code: %v, error msg: %v", resp.StatusCode, string(b))
+		return fmt.Errorf("failed to create security group rule, status code: %v, error msg: %v", resp.StatusCode, body)
 	}
 	return nil
 }
@@ -286,7 +278,7 @@ func (ns *networkService) CreateSecurityGroupRuleForSG(ctx context.Context, auth
 		ns.logger.WithError(err).Error("failed to marshal request")
 		return err
 	}
-	r, err := http.NewRequest("POST", fmt.Sprintf("%s/%s", config.GlobalConfig.GetEndpointsConfig().NetworkEndpoint, constants.SecurityGroupRulesPath), bytes.NewBuffer(data))
+	r, err := newOpenStackRequest(authToken, openStackNetwork, "POST", constants.SecurityGroupRulesPath, bytes.NewBuffer(data))
 	if err != nil {
 		ns.logger.WithError(err).Error("failed to create request")
 		return err
@@ -295,8 +287,7 @@ func (ns *networkService) CreateSecurityGroupRuleForSG(ctx context.Context, auth
 	r.Header.Add("X-Auth-Token", token)
 	r.Header.Add("Content-Type", "application/json")
 
-	client := &http.Client{}
-	resp, err := client.Do(r)
+	resp, err := ns.client.Do(r)
 	if err != nil {
 		ns.logger.WithError(err).Error("failed to send request")
 		return err
@@ -304,16 +295,12 @@ func (ns *networkService) CreateSecurityGroupRuleForSG(ctx context.Context, auth
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusCreated {
-		b, err := httputil.DumpResponse(resp, true)
-		if err != nil {
-			log.Fatalln(err)
-		}
-
+		body := errorResponseBody(resp)
 		ns.logger.WithFields(logrus.Fields{
 			"status_code": resp.StatusCode,
-			"error_msg":   string(b),
+			"error_msg":   body,
 		}).Error("failed to create security group rule")
-		return fmt.Errorf("failed to create security group rule, status code: %v, error msg: %v", resp.StatusCode, string(b))
+		return fmt.Errorf("failed to create security group rule, status code: %v, error msg: %v", resp.StatusCode, body)
 	}
 	return nil
 }
@@ -325,7 +312,7 @@ func (ns *networkService) CreateFloatingIP(ctx context.Context, authToken string
 		ns.logger.WithError(err).Error("failed to marshal request")
 		return resource.CreateFloatingIPResponse{}, err
 	}
-	r, err := http.NewRequest("POST", fmt.Sprintf("%s/%s", config.GlobalConfig.GetEndpointsConfig().NetworkEndpoint, constants.FloatingIPPath), bytes.NewBuffer(data))
+	r, err := newOpenStackRequest(authToken, openStackNetwork, "POST", constants.FloatingIPPath, bytes.NewBuffer(data))
 	if err != nil {
 		ns.logger.WithError(err).Error("failed to create request")
 		return resource.CreateFloatingIPResponse{}, err
@@ -334,8 +321,7 @@ func (ns *networkService) CreateFloatingIP(ctx context.Context, authToken string
 	r.Header.Add("X-Auth-Token", token)
 	r.Header.Add("Content-Type", "application/json")
 
-	client := &http.Client{}
-	resp, err := client.Do(r)
+	resp, err := ns.client.Do(r)
 	if err != nil {
 		ns.logger.WithError(err).Error("failed to send request")
 		return resource.CreateFloatingIPResponse{}, err
@@ -344,15 +330,13 @@ func (ns *networkService) CreateFloatingIP(ctx context.Context, authToken string
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusCreated {
+		body := errorResponseBody(resp)
 		ns.logger.WithFields(logrus.Fields{
 			"status_code": resp.StatusCode,
 			"error_msg":   resp.Status,
+			"body":        body,
 		}).Error("failed to create floating ip")
-		b, err := httputil.DumpResponse(resp, true)
-		if err != nil {
-			log.Fatalln(err)
-		}
-		return resource.CreateFloatingIPResponse{}, fmt.Errorf("failed to create floating ip, status code: %v, error msg: %v, full msg: %v", resp.StatusCode, resp.Status, string(b))
+		return resource.CreateFloatingIPResponse{}, fmt.Errorf("failed to create floating ip, status code: %v, error msg: %v, full msg: %v", resp.StatusCode, resp.Status, body)
 	}
 
 	var respDecoder resource.CreateFloatingIPResponse
@@ -366,7 +350,7 @@ func (ns *networkService) CreateFloatingIP(ctx context.Context, authToken string
 
 func (ns *networkService) GetFloatingIP(ctx context.Context, authToken, floatingIPID string) (resource.CreateFloatingIPResponse, error) {
 	token := strings.Clone(authToken)
-	r, err := http.NewRequest("GET", fmt.Sprintf("%s/%s/%s", config.GlobalConfig.GetEndpointsConfig().NetworkEndpoint, constants.FloatingIPPath, floatingIPID), nil)
+	r, err := newOpenStackRequest(authToken, openStackNetwork, "GET", fmt.Sprintf("%s/%s", constants.FloatingIPPath, floatingIPID), nil)
 	if err != nil {
 		ns.logger.WithError(err).Error("failed to create request")
 		return resource.CreateFloatingIPResponse{}, err
@@ -375,8 +359,7 @@ func (ns *networkService) GetFloatingIP(ctx context.Context, authToken, floating
 	r.Header.Add("X-Auth-Token", token)
 	r.Header.Add("Content-Type", "application/json")
 
-	client := &http.Client{}
-	resp, err := client.Do(r)
+	resp, err := ns.client.Do(r)
 	if err != nil {
 		ns.logger.WithError(err).Error("failed to send request")
 		return resource.CreateFloatingIPResponse{}, err
@@ -384,12 +367,11 @@ func (ns *networkService) GetFloatingIP(ctx context.Context, authToken, floating
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(resp.Body)
 		ns.logger.WithFields(logrus.Fields{
 			"floatingIPID": floatingIPID,
 			"status_code":  resp.StatusCode,
 		}).Error("failed to get floating ip")
-		return resource.CreateFloatingIPResponse{}, fmt.Errorf("failed to get floating ip: status %d: %s", resp.StatusCode, string(b))
+		return resource.CreateFloatingIPResponse{}, fmt.Errorf("failed to get floating ip: status %d: %s", resp.StatusCode, errorResponseBody(resp))
 	}
 
 	var respDecoder resource.CreateFloatingIPResponse
@@ -402,7 +384,7 @@ func (ns *networkService) GetFloatingIP(ctx context.Context, authToken, floating
 
 func (ns *networkService) DeleteSecurityGroup(ctx context.Context, authToken, clusterSecurityGroupId string) error {
 	token := strings.Clone(authToken)
-	r, err := http.NewRequest("DELETE", fmt.Sprintf("%s/%s/%s", config.GlobalConfig.GetEndpointsConfig().NetworkEndpoint, constants.SecurityGroupPath, clusterSecurityGroupId), nil)
+	r, err := newOpenStackRequest(authToken, openStackNetwork, "DELETE", fmt.Sprintf("%s/%s", constants.SecurityGroupPath, clusterSecurityGroupId), nil)
 	if err != nil {
 		ns.logger.WithError(err).Error("failed to create request")
 		return err
@@ -410,8 +392,7 @@ func (ns *networkService) DeleteSecurityGroup(ctx context.Context, authToken, cl
 	r.Header = make(http.Header)
 	r.Header.Add("X-Auth-Token", token)
 
-	client := &http.Client{}
-	resp, err := client.Do(r)
+	resp, err := ns.client.Do(r)
 	if err != nil {
 		ns.logger.WithError(err).Error("failed to send request")
 		return err
@@ -428,7 +409,7 @@ func (ns *networkService) DeleteSecurityGroup(ctx context.Context, authToken, cl
 
 func (ns *networkService) DeleteFloatingIP(ctx context.Context, authToken, floatingIPID string) error {
 	token := strings.Clone(authToken)
-	r, err := http.NewRequest("DELETE", fmt.Sprintf("%s/%s/%s", config.GlobalConfig.GetEndpointsConfig().NetworkEndpoint, constants.FloatingIPPath, floatingIPID), nil)
+	r, err := newOpenStackRequest(authToken, openStackNetwork, "DELETE", fmt.Sprintf("%s/%s", constants.FloatingIPPath, floatingIPID), nil)
 	if err != nil {
 		ns.logger.WithError(err).Error("failed to create request")
 		return err
@@ -436,8 +417,7 @@ func (ns *networkService) DeleteFloatingIP(ctx context.Context, authToken, float
 	r.Header = make(http.Header)
 	r.Header.Add("X-Auth-Token", token)
 
-	client := &http.Client{}
-	resp, err := client.Do(r)
+	resp, err := ns.client.Do(r)
 	if err != nil {
 		ns.logger.WithError(err).Error("failed to send request")
 		return err
@@ -453,7 +433,7 @@ func (ns *networkService) DeleteFloatingIP(ctx context.Context, authToken, float
 
 func (ns *networkService) GetSecurityGroupByID(ctx context.Context, authToken, securityGroupID string) (resource.GetSecurityGroupResponse, error) {
 	token := strings.Clone(authToken)
-	r, err := http.NewRequest("GET", fmt.Sprintf("%s/%s/%s", config.GlobalConfig.GetEndpointsConfig().NetworkEndpoint, constants.SecurityGroupPath, securityGroupID), nil)
+	r, err := newOpenStackRequest(authToken, openStackNetwork, "GET", fmt.Sprintf("%s/%s", constants.SecurityGroupPath, securityGroupID), nil)
 	if err != nil {
 		ns.logger.WithError(err).Error("failed to create request")
 		return resource.GetSecurityGroupResponse{}, err
@@ -461,8 +441,7 @@ func (ns *networkService) GetSecurityGroupByID(ctx context.Context, authToken, s
 	r.Header = make(http.Header)
 	r.Header.Add("X-Auth-Token", token)
 
-	client := &http.Client{}
-	resp, err := client.Do(r)
+	resp, err := ns.client.Do(r)
 	if err != nil {
 		ns.logger.WithError(err).Error("failed to send request")
 		return resource.GetSecurityGroupResponse{}, err
@@ -495,7 +474,11 @@ func (ns *networkService) GetSecurityGroupByID(ctx context.Context, authToken, s
 
 func (ns *networkService) ListSecurityGroupsByName(ctx context.Context, authToken, name string) (resource.ListSecurityGroupsResponse, error) {
 	token := strings.Clone(authToken)
-	base := fmt.Sprintf("%s/%s", config.GlobalConfig.GetEndpointsConfig().NetworkEndpoint, constants.SecurityGroupPath)
+	base, err := openStackURL(authToken, openStackNetwork, constants.SecurityGroupPath)
+	if err != nil {
+		ns.logger.WithError(err).Error("failed to create request")
+		return resource.ListSecurityGroupsResponse{}, err
+	}
 	u, err := url.Parse(base)
 	if err != nil {
 		return resource.ListSecurityGroupsResponse{}, err
@@ -512,8 +495,7 @@ func (ns *networkService) ListSecurityGroupsByName(ctx context.Context, authToke
 	r.Header = make(http.Header)
 	r.Header.Add("X-Auth-Token", token)
 
-	client := &http.Client{}
-	resp, err := client.Do(r)
+	resp, err := ns.client.Do(r)
 	if err != nil {
 		ns.logger.WithError(err).Error("failed to send request")
 		return resource.ListSecurityGroupsResponse{}, err
@@ -521,8 +503,7 @@ func (ns *networkService) ListSecurityGroupsByName(ctx context.Context, authToke
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(resp.Body)
-		return resource.ListSecurityGroupsResponse{}, fmt.Errorf("failed to list security groups by name, status code: %v, body: %v", resp.StatusCode, string(b))
+		return resource.ListSecurityGroupsResponse{}, fmt.Errorf("failed to list security groups by name, status code: %v, body: %v", resp.StatusCode, errorResponseBody(resp))
 	}
 
 	body, err := io.ReadAll(resp.Body)
@@ -538,7 +519,7 @@ func (ns *networkService) ListSecurityGroupsByName(ctx context.Context, authToke
 
 func (ns *networkService) GetSubnetByID(ctx context.Context, authToken, subnetID string) (resource.SubnetResponse, error) {
 	token := strings.Clone(authToken)
-	r, err := http.NewRequest("GET", fmt.Sprintf("%s/%s/%s", config.GlobalConfig.GetEndpointsConfig().NetworkEndpoint, constants.SubnetsPath, subnetID), nil)
+	r, err := newOpenStackRequest(authToken, openStackNetwork, "GET", fmt.Sprintf("%s/%s", constants.SubnetsPath, subnetID), nil)
 	if err != nil {
 		ns.logger.WithError(err).Error("failed to create request")
 		return resource.SubnetResponse{}, err
@@ -546,8 +527,7 @@ func (ns *networkService) GetSubnetByID(ctx context.Context, authToken, subnetID
 	r.Header = make(http.Header)
 	r.Header.Add("X-Auth-Token", token)
 
-	client := &http.Client{}
-	resp, err := client.Do(r)
+	resp, err := ns.client.Do(r)
 	if err != nil {
 		ns.logger.WithError(err).Error("failed to send request")
 		return resource.SubnetResponse{}, err
@@ -580,15 +560,14 @@ func (ns *networkService) GetSubnetByID(ctx context.Context, authToken, subnetID
 
 func (ns *networkService) GetComputeNetworkPorts(ctx context.Context, authToken, instanceID string) (resource.NetworkPortsResponse, error) {
 	token := strings.Clone(authToken)
-	getNetworkDetail, err := http.NewRequest("GET", fmt.Sprintf("%s/%s/%s/%s", config.GlobalConfig.GetEndpointsConfig().ComputeEndpoint, constants.ComputePath, instanceID, constants.OSInterfacePath), nil)
+	getNetworkDetail, err := newOpenStackRequest(authToken, openStackCompute, "GET", fmt.Sprintf("%s/%s/%s", constants.ComputePath, instanceID, constants.OSInterfacePath), nil)
 	if err != nil {
 		ns.logger.WithError(err).Error("failed to create request")
 		return resource.NetworkPortsResponse{}, err
 	}
 	getNetworkDetail.Header.Add("X-Auth-Token", token)
 
-	client := &http.Client{}
-	resp, err := client.Do(getNetworkDetail)
+	resp, err := ns.client.Do(getNetworkDetail)
 	if err != nil {
 		ns.logger.WithError(err).Error("failed to send request")
 		return resource.NetworkPortsResponse{}, err
@@ -623,7 +602,7 @@ func (ns *networkService) GetComputeNetworkPorts(ctx context.Context, authToken,
 
 func (ns *networkService) DeleteNetworkPort(ctx context.Context, authToken string, portID string) error {
 	token := strings.Clone(authToken)
-	r, err := http.NewRequest("DELETE", fmt.Sprintf("%s/%s/%s", config.GlobalConfig.GetEndpointsConfig().NetworkEndpoint, constants.NetworkPort, portID), nil)
+	r, err := newOpenStackRequest(authToken, openStackNetwork, "DELETE", fmt.Sprintf("%s/%s", constants.NetworkPort, portID), nil)
 	if err != nil {
 		ns.logger.WithError(err).Error("failed to create request")
 		return err
@@ -631,8 +610,7 @@ func (ns *networkService) DeleteNetworkPort(ctx context.Context, authToken strin
 	r.Header = make(http.Header)
 	r.Header.Add("X-Auth-Token", token)
 
-	client := &http.Client{}
-	resp, err := client.Do(r)
+	resp, err := ns.client.Do(r)
 	if err != nil {
 		ns.logger.WithError(err).Error("failed to send request")
 		return err
@@ -649,7 +627,7 @@ func (ns *networkService) DeleteNetworkPort(ctx context.Context, authToken strin
 
 func (ns *networkService) GetSecurityGroupPorts(ctx context.Context, authToken, securityGroupID string) (resource.NetworkPortsResponse, error) {
 	token := strings.Clone(authToken)
-	r, err := http.NewRequest("GET", fmt.Sprintf("%s/%s", config.GlobalConfig.GetEndpointsConfig().NetworkEndpoint, constants.NetworkPort), nil)
+	r, err := newOpenStackRequest(authToken, openStackNetwork, "GET", constants.NetworkPort, nil)
 	if err != nil {
 		ns.logger.WithError(err).Error("failed to create request")
 		return resource.NetworkPortsResponse{}, err
@@ -657,8 +635,7 @@ func (ns *networkService) GetSecurityGroupPorts(ctx context.Context, authToken, 
 	r.Header = make(http.Header)
 	r.Header.Add("X-Auth-Token", token)
 
-	client := &http.Client{}
-	resp, err := client.Do(r)
+	resp, err := ns.client.Do(r)
 	if err != nil {
 		ns.logger.WithError(err).Error("failed to send request")
 		return resource.NetworkPortsResponse{}, err

@@ -74,6 +74,12 @@ func TestComputeSteps_TemplateUnavailable(t *testing.T) {
 			} else {
 				m.compute.EXPECT().GetServerGroup(gomock.Any(), "tok", "srvgrp-m").Return(resource.GetServerGroupResponse{}, nil)
 			}
+			// The token is issued before the script is rendered; one that is never redeemed expires.
+			role := nodeBootstrapRoleJoin
+			if phase == "bootstrap master" {
+				role = nodeBootstrapRoleInit
+			}
+			expectBootstrapTokensIssued(t, m.secrets, role, 1)
 			if phase == "bootstrap master" {
 				err = svc.stepEnsureComputes(context.Background(), "tok", sgPortsRequest(), computesCluster(t))
 			} else {
@@ -132,6 +138,7 @@ func TestBootstrapCompute_AdoptsMasterAndReportsFailures(t *testing.T) {
 				}
 				if stage == "create" || stage == "new member" {
 					rows["server_master"] = nil
+					expectBootstrapTokensIssued(t, m.secrets, nodeBootstrapRoleInit, 1)
 					var createErr error
 					if stage == "create" {
 						createErr = boom

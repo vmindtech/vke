@@ -94,3 +94,54 @@ func TestDecryptAESGCM_Errors(t *testing.T) {
 		})
 	}
 }
+
+func TestSealAESGCM_RoundTripAndBinding(t *testing.T) {
+	t.Parallel()
+
+	key := testKey()
+	sealed, err := SealAESGCM(key, "secret-value", "vke|cluster_credential|cid-1")
+	require.NoError(t, err)
+	assert.True(t, IsSealed(sealed))
+
+	plain, err := OpenAESGCM(key, sealed, "vke|cluster_credential|cid-1")
+	require.NoError(t, err)
+	assert.Equal(t, "secret-value", plain)
+
+	// A ciphertext moved to another cluster or another purpose must not open.
+	_, err = OpenAESGCM(key, sealed, "vke|cluster_credential|cid-2")
+	require.Error(t, err)
+	_, err = OpenAESGCM(key, sealed, "vke|delete_credential|cid-1")
+	require.Error(t, err)
+
+	_, err = OpenAESGCM(DeriveKeySHA256("other"), sealed, "vke|cluster_credential|cid-1")
+	require.Error(t, err)
+}
+
+func TestSealAESGCM_NoncesDiffer(t *testing.T) {
+	t.Parallel()
+
+	key := testKey()
+	a, err := SealAESGCM(key, "same", "aad")
+	require.NoError(t, err)
+	b, err := SealAESGCM(key, "same", "aad")
+	require.NoError(t, err)
+	assert.NotEqual(t, a, b)
+}
+
+func TestOpenAESGCM_RejectsLegacyAndGarbage(t *testing.T) {
+	t.Parallel()
+
+	key := testKey()
+	legacy, err := EncryptAESGCM(key, "secret-value")
+	require.NoError(t, err)
+	assert.False(t, IsSealed(legacy))
+	_, err = OpenAESGCM(key, legacy, "aad")
+	require.ErrorContains(t, err, "not sealed")
+
+	assert.False(t, IsSealed(""))
+	assert.False(t, IsSealed(SealedPrefix))
+	_, err = OpenAESGCM(key, SealedPrefix+"!!!", "aad")
+	require.ErrorContains(t, err, "base64")
+	_, err = OpenAESGCM(key, SealedPrefix+"AAAA", "aad")
+	require.ErrorContains(t, err, "too short")
+}

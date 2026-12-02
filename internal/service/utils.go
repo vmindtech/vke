@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"math/rand"
 	"net/http"
 	"text/template"
@@ -15,28 +16,16 @@ import (
 // sleepFn is swapped out in unit tests to avoid real waits.
 var sleepFn = time.Sleep
 
-func GenerateUserDataFromTemplate(
-	initiliazeFlag,
-	rke2AgentType,
-	rke2Token,
-	serverAddress,
-	kubeVersion,
-	clusterName,
-	clusterUUID,
-	projectUUID,
-	vkeAPIEndpoint,
-	token,
-	vkeAgentVersion,
-	rke2NodeLabel,
-	rke2NodeTaints,
-	vkeCloudAuthURL,
-	clusterAutoscalerVersion,
-	cloudProviderVkeVersion,
-	applicationCredentialID,
-	applicationCredentialKey,
-	clusterAgentVersion,
-	loadBalancerFloatingNetworkID string,
-) (string, error) {
+// GenerateUserDataFromTemplate renders the init script of one new node. It takes three values and the
+// template has a place for nothing else: where VKE is, which vke-agent release to download, and the
+// node's bootstrap token. Nothing about the cluster or the node can end up in user data, and no join
+// token, Keystone token or application credential either; the node gets all of that from VKE when it
+// redeems the token. See issueNodeBootstrapToken.
+func GenerateUserDataFromTemplate(vkeAPIEndpoint, vkeAgentVersion, bootstrapToken string) (string, error) {
+	if bootstrapToken == "" {
+		// Without it the node has no way to learn what it is or to get its join secrets.
+		return "", errors.New("node user data needs a bootstrap token")
+	}
 	shFile := "scripts/rke2-init-sh.tpl"
 	t, err := template.ParseFiles(shFile)
 	if err != nil {
@@ -45,28 +34,12 @@ func GenerateUserDataFromTemplate(
 
 	var tpl bytes.Buffer
 
-	if err := t.Execute(&tpl, map[string]string{
-		"initiliazeFlag":                initiliazeFlag,
-		"rke2AgentType":                 rke2AgentType,
-		"rke2Token":                     rke2Token,
-		"serverAddress":                 serverAddress,
-		"kubeVersion":                   kubeVersion,
-		"clusterName":                   clusterName,
-		"clusterUUID":                   clusterUUID,
-		"projectUUID":                   projectUUID,
-		"vkeAPIEndpoint":                vkeAPIEndpoint,
-		"authToken":                     token,
-		"vkeAgentVersion":               vkeAgentVersion,
-		"rke2NodeLabel":                 rke2NodeLabel,
-		"vkeCloudAuthURL":               vkeCloudAuthURL,
-		"clusterAutoscalerVersion":      clusterAutoscalerVersion,
-		"cloudProviderVkeVersion":       cloudProviderVkeVersion,
-		"applicationCredentialID":       applicationCredentialID,
-		"applicationCredentialKey":      applicationCredentialKey,
-		"clusterAgentVersion":           clusterAgentVersion,
-		"loadBalancerFloatingNetworkID": loadBalancerFloatingNetworkID,
-		"rke2NodeTaints":                rke2NodeTaints,
-	}); err != nil {
+	// Every value is shell-quoted before it reaches the script; see shellQuote.
+	if err := t.Execute(&tpl, shellQuoteValues(map[string]string{
+		"vkeAPIEndpoint":  vkeAPIEndpoint,
+		"vkeAgentVersion": vkeAgentVersion,
+		"bootstrapToken":  bootstrapToken,
+	})); err != nil {
 		return "", err
 	}
 
@@ -117,6 +90,9 @@ func CreateHTTPClient() http.Client {
 
 	return http.Client{
 		Transport: t,
-		Timeout:   time.Second * 30,
+		Timeout:   openStackRequestTimeout,
 	}
 }
+
+// openStackRequestTimeout bounds every request VKE makes to OpenStack and Cloudflare.
+const openStackRequestTimeout = 30 * time.Second

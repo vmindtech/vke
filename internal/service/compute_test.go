@@ -115,8 +115,8 @@ func TestDeleteServer_DeletesAttachedVolumes(t *testing.T) {
 	serviceHTTPServer(t,
 		serviceHTTPStep{method: "GET", uri: "/v2.1/servers/server-1/os-volume_attachments", status: 200, body: `{"volumeAttachments":[{"volumeId":"vol-1"},{"volumeId":"vol-2"}]}`},
 		serviceHTTPStep{method: "DELETE", uri: "/v2.1/servers/server-1", status: 204},
-		serviceHTTPStep{method: "DELETE", uri: "/volumes/vol-1", status: 202},
-		serviceHTTPStep{method: "DELETE", uri: "/volumes/vol-2", status: 404},
+		serviceHTTPStep{method: "DELETE", uri: "/v3/volumes/vol-1", status: 202},
+		serviceHTTPStep{method: "DELETE", uri: "/v3/volumes/vol-2", status: 404},
 	)
 	svc := NewComputeService(testutil.NopLogger(), nil, nil)
 	require.NoError(t, svc.DeleteServer(context.Background(), "tok", "server-1"))
@@ -141,7 +141,7 @@ func TestDeleteServer_FailureStopsCleanup(t *testing.T) {
 			case "server delete":
 				steps = append(steps, serviceHTTPStep{method: "DELETE", uri: "/v2.1/servers/server-1", status: 500})
 			case "volume delete":
-				steps = append(steps, serviceHTTPStep{method: "DELETE", uri: "/v2.1/servers/server-1", status: 204}, serviceHTTPStep{method: "DELETE", uri: "/volumes/vol-1", status: 500})
+				steps = append(steps, serviceHTTPStep{method: "DELETE", uri: "/v2.1/servers/server-1", status: 204}, serviceHTTPStep{method: "DELETE", uri: "/v3/volumes/vol-1", status: 500})
 			}
 			serviceHTTPServer(t, steps...)
 			svc := NewComputeService(testutil.NopLogger(), nil, nil)

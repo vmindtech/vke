@@ -140,6 +140,9 @@ func TestRunDestroyCluster_CredentialAndStatusFailures(t *testing.T) {
 			}
 			m.clusters.EXPECT().GetClusterByUUID(gomock.Any(), "cid-1").Return(cluster, nil)
 			callerToken := ""
+			if stage == "no credentials" {
+				expectNoStagedCredential(m, SecretPurposeDelete)
+			}
 			if stage != "no credentials" {
 				callerToken = "caller-tok"
 				var checkErr error
@@ -161,6 +164,7 @@ func TestRunDestroyCluster_CredentialAndStatusFailures(t *testing.T) {
 			if stage == "audit" {
 				m.clusters.EXPECT().DeleteUpdateCluster(gomock.Any(), gomock.Any(), "cid-1").Return(nil)
 				m.audit.EXPECT().CreateAuditLog(gomock.Any(), gomock.Any()).Return(boom)
+				expectDestroyScrub(m, true)
 			}
 			err := svc.RunDestroyCluster(context.Background(), callerToken, "cid-1")
 			switch stage {

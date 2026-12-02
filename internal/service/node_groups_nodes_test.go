@@ -92,6 +92,7 @@ func TestAddNode_CreatesWorker(t *testing.T) {
 	svc, m := newNodeGroupsServiceForTest(t)
 	computesConfig(t)
 	testutil.ChdirRepoRoot(t)
+	issued := expectBootstrapTokensIssued(t, m.secrets, nodeBootstrapRoleJoin, 1)
 	m.clusters.EXPECT().GetClusterByUUID(gomock.Any(), "cid-1").Return(nodeGroupsTestCluster(), nil)
 	m.identity.EXPECT().CheckAuthToken(gomock.Any(), "tok", "p1").Return(nil)
 	m.nodeGroups.EXPECT().GetNodeGroupByUUID(gomock.Any(), "ng-1").Return(nodeGroupsTestGroup(), nil)
@@ -133,9 +134,15 @@ func TestAddNode_CreatesWorker(t *testing.T) {
 	assert.True(t, created.Server.BlockDeviceMappingV2[0].DeleteOnTermination)
 	script, err := base64.StdEncoding.DecodeString(created.Server.UserData)
 	require.NoError(t, err)
-	for _, value := range []string{"reg-token", "api.example.test", "role=worker", "dedicated=worker:NoSchedule"} {
-		assert.Contains(t, string(script), value)
-	}
+	// Neither the join token nor the caller's own Keystone token, which created the server, is left in
+	// the node's user data, and nothing about the cluster or the node group either.
+	require.Len(t, *issued, 1)
+	assertOnlyBootstrapTokenInUserData(t, string(script), (*issued)[0], "reg-token", "demo")
+	// The node group's labels and taints wait with the token until the node asks.
+	assert.Equal(t, WorkerServerType, (*issued)[0].AgentType)
+	assert.Equal(t, "api.example.test", (*issued)[0].ServerAddress)
+	assert.Contains(t, (*issued)[0].NodeLabels, "role=worker")
+	assert.Contains(t, (*issued)[0].NodeTaints, "dedicated=worker:NoSchedule")
 }
 
 func serverGroupMembers(ids ...string) resource.GetServerGroupResponse {

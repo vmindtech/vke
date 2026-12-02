@@ -26,6 +26,7 @@ func TestInitCreateCluster_DependencyFailures(t *testing.T) {
 			computesConfig(t)
 			boom := errors.New("dependency unavailable")
 			m.clusters.EXPECT().GetClusterByUUID(gomock.Any(), "cid-1").Return(nil, nil)
+			// The caller is authorized before the name lookup, so the check happens in every stage.
 			m.identity.EXPECT().CheckAuthToken(gomock.Any(), "tok", "p1").Return(nil)
 			var nameErr error
 			if stage == "name lookup" {
@@ -38,15 +39,24 @@ func TestInitCreateCluster_DependencyFailures(t *testing.T) {
 					createErr = boom
 				}
 				m.identity.EXPECT().CreateApplicationCredential(gomock.Any(), "cid-1", "tok").Return(resource.CreateApplicationCredentialResponse{Credential: resource.Credential{ID: "ac-1", Secret: "secret"}}, createErr)
+				if createErr == nil {
+					m.identity.EXPECT().CreateExpiringApplicationCredential(gomock.Any(), "tok", "vke-provision-cid-1", gomock.Any(), gomock.Any()).
+						Return(resource.CreateApplicationCredentialResponse{Credential: resource.Credential{ID: "pc-1", Secret: "provision-secret"}}, nil)
+				}
 				if stage == "encryption entropy" {
 					testutil.SwapVar(t, &rand.Reader, iotest.ErrReader(boom))
+					// the secrets cannot be sealed: both credentials are removed from Keystone again
+					m.identity.EXPECT().DeleteApplicationCredential(gomock.Any(), "tok", "ac-1").Return(nil)
+					m.identity.EXPECT().DeleteApplicationCredential(gomock.Any(), "tok", "pc-1").Return(nil)
+					m.secrets.EXPECT().DeleteSecrets(gomock.Any(), "cid-1").Return(nil)
 				}
 				if stage == "audit" {
-					m.resources.EXPECT().CreateResource(gomock.Any(), gomock.Any()).Return(nil)
+					m.secrets.EXPECT().PutSecret(gomock.Any(), gomock.Any()).Return(nil).Times(2)
+					m.resources.EXPECT().CreateResource(gomock.Any(), gomock.Any()).Return(nil).Times(2)
 					m.audit.EXPECT().CreateAuditLog(gomock.Any(), gomock.Any()).Return(boom)
 					m.clusters.EXPECT().CreateCluster(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, c *model.Cluster) error {
 						assert.Equal(t, constants.CreateStateInitial, c.CreateState)
-						assert.NotEmpty(t, c.ApplicationCredentialSecretEnc)
+						assert.Empty(t, c.ApplicationCredentialSecretEnc, "no credential secret may be written to the cluster row")
 						return nil
 					})
 				}
@@ -93,12 +103,8 @@ func TestClusterReads_DependencyFailures(t *testing.T) {
 					_, err = svc.UpdateCluster(context.Background(), "tok", "cid-1", updateRequest())
 				}
 				if stage == "missing project" {
-					if operation == "kubeconfig" {
-						// Existing behavior: this guard returns the nil lookup error.
-						require.NoError(t, err)
-					} else {
-						require.ErrorContains(t, err, "failed to get cluster")
-					}
+					// Every read refuses a cluster without a project; none answers with an empty success.
+					require.ErrorContains(t, err, "failed to get cluster")
 				} else {
 					require.ErrorIs(t, err, boom)
 				}

@@ -1,15 +1,9 @@
-/*!40101 SET @OLD_CHARACTER_SET_CLIENT=@@CHARACTER_SET_CLIENT */;
-/*!40101 SET @OLD_CHARACTER_SET_RESULTS=@@CHARACTER_SET_RESULTS */;
-/*!40101 SET @OLD_COLLATION_CONNECTION=@@COLLATION_CONNECTION */;
-/*!50503 SET NAMES utf8mb4 */;
-/*!40103 SET @OLD_TIME_ZONE=@@TIME_ZONE */;
-/*!40103 SET TIME_ZONE='+00:00' */;
-/*!40014 SET @OLD_UNIQUE_CHECKS=@@UNIQUE_CHECKS, UNIQUE_CHECKS=0 */;
-/*!40014 SET @OLD_FOREIGN_KEY_CHECKS=@@FOREIGN_KEY_CHECKS, FOREIGN_KEY_CHECKS=0 */;
-/*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */;
-/*!40111 SET @OLD_SQL_NOTES=@@SQL_NOTES, SQL_NOTES=0 */;
-/*!40101 SET @saved_cs_client     = @@character_set_client */;
-/*!50503 SET character_set_client = utf8mb4 */;
+-- Baseline: the tables VKE had before migration 0001. With it, make migrate-up builds the whole schema in
+-- an empty database, and that database has a migration record from the start.
+--
+-- Every statement is CREATE TABLE IF NOT EXISTS, so nothing changes where the tables already exist, and a
+-- database whose record is at version 1 or later does not run this file at all.
+
 CREATE TABLE IF NOT EXISTS `audit_log` (
   `id` int NOT NULL AUTO_INCREMENT,
   `project_uuid` varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci DEFAULT NULL,
@@ -18,9 +12,7 @@ CREATE TABLE IF NOT EXISTS `audit_log` (
   `create_date` datetime DEFAULT NULL,
   PRIMARY KEY (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-/*!40101 SET character_set_client = @saved_cs_client */;
-/*!40101 SET @saved_cs_client     = @@character_set_client */;
-/*!50503 SET character_set_client = utf8mb4 */;
+
 CREATE TABLE IF NOT EXISTS `clusters` (
   `id` int NOT NULL AUTO_INCREMENT,
   `cluster_uuid` varchar(36) DEFAULT NULL,
@@ -44,16 +36,10 @@ CREATE TABLE IF NOT EXISTS `clusters` (
   `application_credential_id` varchar(36) DEFAULT NULL,
   `cluster_certificate_expire_date` datetime DEFAULT NULL,
   `delete_state` enum('INITIAL','LOADBALANCER','DNS','FLOATING_IP','NODES','SECURITY_GROUPS','CREDENTIALS','COMPLETED') DEFAULT NULL,
-  `application_credential_secret_enc` text,
-  `create_request` json DEFAULT NULL,
-  `cluster_subdomain_hash` varchar(36) DEFAULT NULL,
-  `create_state` enum('INITIAL','LOADBALANCER','FLOATING_IP','SECURITY_GROUPS','SERVER_GROUPS','PORTS','COMPUTES','DNS','KUBECONFIG','COMPLETED') DEFAULT 'INITIAL',
   PRIMARY KEY (`id`),
   UNIQUE KEY `cluster_uuid` (`cluster_uuid`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-/*!40101 SET character_set_client = @saved_cs_client */;
-/*!40101 SET @saved_cs_client     = @@character_set_client */;
-/*!50503 SET character_set_client = utf8mb4 */;
+
 CREATE TABLE IF NOT EXISTS `errors` (
   `id` bigint NOT NULL AUTO_INCREMENT,
   `cluster_uuid` varchar(36) DEFAULT NULL,
@@ -63,36 +49,7 @@ CREATE TABLE IF NOT EXISTS `errors` (
   KEY `idx_cluster_uuid` (`cluster_uuid`),
   KEY `idx_created_at` (`created_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='Stores cluster operation errors for monitoring and debugging';
-/*!40101 SET character_set_client = @saved_cs_client */;
-/*!40101 SET @saved_cs_client     = @@character_set_client */;
-/*!50503 SET character_set_client = utf8mb4 */;
-CREATE TABLE IF NOT EXISTS `jobs` (
-  `id` bigint NOT NULL AUTO_INCREMENT,
-  `job_uuid` varchar(36) NOT NULL,
-  `job_type` varchar(64) NOT NULL,
-  `status` varchar(24) NOT NULL,
-  `idempotency_key` varchar(128) NOT NULL,
-  `cluster_uuid` varchar(36) DEFAULT NULL,
-  `project_uuid` varchar(36) DEFAULT NULL,
-  `payload` json DEFAULT NULL,
-  `attempts` int NOT NULL DEFAULT '0',
-  `max_attempts` int NOT NULL DEFAULT '10',
-  `last_error` text,
-  `next_run_at` datetime DEFAULT NULL,
-  `locked_by` varchar(64) DEFAULT NULL,
-  `locked_at` datetime DEFAULT NULL,
-  `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  `updated_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-  PRIMARY KEY (`id`),
-  UNIQUE KEY `uq_job_uuid` (`job_uuid`),
-  UNIQUE KEY `uq_idempotency_key` (`idempotency_key`),
-  KEY `idx_status_next` (`status`,`next_run_at`),
-  KEY `idx_cluster_uuid` (`cluster_uuid`),
-  KEY `idx_project_uuid` (`project_uuid`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-/*!40101 SET character_set_client = @saved_cs_client */;
-/*!40101 SET @saved_cs_client     = @@character_set_client */;
-/*!50503 SET character_set_client = utf8mb4 */;
+
 CREATE TABLE IF NOT EXISTS `kubeconfigs` (
   `id` int NOT NULL AUTO_INCREMENT,
   `cluster_uuid` varchar(36) DEFAULT NULL,
@@ -103,9 +60,7 @@ CREATE TABLE IF NOT EXISTS `kubeconfigs` (
   UNIQUE KEY `cluster_uuid` (`cluster_uuid`),
   CONSTRAINT `kubeconfigs_ibfk_1` FOREIGN KEY (`cluster_uuid`) REFERENCES `clusters` (`cluster_uuid`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-/*!40101 SET character_set_client = @saved_cs_client */;
-/*!40101 SET @saved_cs_client     = @@character_set_client */;
-/*!50503 SET character_set_client = utf8mb4 */;
+
 CREATE TABLE IF NOT EXISTS `node_groups` (
   `id` int NOT NULL AUTO_INCREMENT,
   `cluster_uuid` varchar(36) DEFAULT NULL,
@@ -126,9 +81,7 @@ CREATE TABLE IF NOT EXISTS `node_groups` (
   `node_group_delete_date` datetime DEFAULT NULL,
   PRIMARY KEY (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-/*!40101 SET character_set_client = @saved_cs_client */;
-/*!40101 SET @saved_cs_client     = @@character_set_client */;
-/*!50503 SET character_set_client = utf8mb4 */;
+
 CREATE TABLE IF NOT EXISTS `resources` (
   `id` int NOT NULL AUTO_INCREMENT,
   `cluster_uuid` varchar(36) DEFAULT NULL,
@@ -136,13 +89,3 @@ CREATE TABLE IF NOT EXISTS `resources` (
   `resource_uuid` varchar(36) DEFAULT NULL,
   PRIMARY KEY (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='Stores cluster-related resources for tracking and management';
-/*!40101 SET character_set_client = @saved_cs_client */;
-/*!40103 SET TIME_ZONE=@OLD_TIME_ZONE */;
-
-/*!40101 SET SQL_MODE=@OLD_SQL_MODE */;
-/*!40014 SET FOREIGN_KEY_CHECKS=@OLD_FOREIGN_KEY_CHECKS */;
-/*!40014 SET UNIQUE_CHECKS=@OLD_UNIQUE_CHECKS */;
-/*!40101 SET CHARACTER_SET_CLIENT=@OLD_CHARACTER_SET_CLIENT */;
-/*!40101 SET CHARACTER_SET_RESULTS=@OLD_CHARACTER_SET_RESULTS */;
-/*!40101 SET COLLATION_CONNECTION=@OLD_COLLATION_CONNECTION */;
-/*!40111 SET SQL_NOTES=@OLD_SQL_NOTES */;

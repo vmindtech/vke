@@ -42,13 +42,18 @@ var errIdempotencyKeyInUse = errors.New("idempotency key is already used by anot
 
 // failure writes the answer for a failed service call. A rejected token always decides the status, whatever
 // the handler would otherwise answer: 401 when Keystone does not accept the token, 403 when it is valid but
-// its user is not a member of the resource's project. Clients read 2xx as "done" and 404 as "the resource is
-// gone", so neither may ever be the answer to an unauthorized call.
+// its user is not a member of the resource's project, or is a member asking for something only the cluster's
+// own credential may do. Clients read 2xx as "done" and 404 as "the resource is gone", so neither may ever be
+// the answer to an unauthorized call.
 func failure(c *fiber.Ctx, err error, status int, msg, clusterUUID, nodeGroupUUID, projectUUID string) error {
 	switch {
 	case errors.Is(err, service.ErrAuthTokenNotAccepted):
 		return c.Status(fiber.StatusUnauthorized).JSON(response.NewErrorResponseWithDetails(
 			utils.ErrorBag{Code: utils.UnauthorizedErrCode, Cause: err}, utils.UnauthorizedMsg, clusterUUID, nodeGroupUUID, projectUUID))
+	case errors.Is(err, service.ErrAuthTokenNotClusterCredential):
+		// A project member, so not the project message: the token is fine, the work is not theirs to do.
+		return c.Status(fiber.StatusForbidden).JSON(response.NewErrorResponseWithDetails(
+			utils.ErrorBag{Code: utils.ForbiddenErrCode, Cause: err}, utils.ClusterCredentialRequiredMsg, clusterUUID, nodeGroupUUID, projectUUID))
 	case errors.Is(err, service.ErrAuthTokenRejected):
 		return c.Status(fiber.StatusForbidden).JSON(response.NewErrorResponseWithDetails(
 			utils.ErrorBag{Code: utils.ForbiddenErrCode, Cause: err}, utils.ForbiddenMsg, clusterUUID, nodeGroupUUID, projectUUID))
@@ -73,6 +78,7 @@ type IAppHandler interface {
 	CreateNodeGroup(c *fiber.Ctx) error
 	GetClusterFlavor(c *fiber.Ctx) error
 	GetClusterErrors(c *fiber.Ctx) error
+	NodeBootstrap(c *fiber.Ctx) error
 	UpdateNodeGroups(c *fiber.Ctx) error
 	DeleteNode(c *fiber.Ctx) error
 	DeleteNodeGroup(c *fiber.Ctx) error
@@ -89,26 +95,11 @@ func NewAppHandler(as service.IAppService) IAppHandler {
 }
 
 func (a *appHandler) App(c *fiber.Ctx) error {
-	err := c.JSON(response.NewSuccessResponse(&resource.AppResource{
-		App:     config.GlobalConfig.GetWebConfig().AppName,
-		Env:     config.GlobalConfig.GetWebConfig().Env,
-		Time:    time.Now(),
-		Version: config.GlobalConfig.GetWebConfig().Version,
-	}))
-
-	if err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(
-			response.NewErrorResponseWithDetails(err, utils.FailedToGetAppMsg, "", "", ""))
-	}
-
-	return nil
+	return c.SendString("vke")
 }
 
 func (a *appHandler) ClusterInfo(c *fiber.Ctx) error {
-	return c.JSON(response.NewSuccessResponse(&resource.ClusterInfoResource{
-		ClusterName: "vke-test-cluster",
-		ClusterID:   "vke-test-cluster",
-	}))
+	return c.SendString("vke")
 }
 
 func (a *appHandler) CreateCluster(c *fiber.Ctx) error {
@@ -244,9 +235,27 @@ func (a *appHandler) CreateCluster(c *fiber.Ctx) error {
 		ClusterStatus:  "CREATING",
 		JobUUID:        jobUUID,
 		IdempotencyKey: idemKey,
+		// Read back from the cluster's row; see storedKubeconfigPublicKey.
+		KubeconfigPublicKey: a.storedKubeconfigPublicKey(ctx, clusterUUID),
 	}
 
 	return c.JSON(response.NewSuccessResponse(resp))
+}
+
+// storedKubeconfigPublicKey returns the age public key the cluster's kubeconfig will be encrypted to, as
+// it is stored on the cluster's row. The create answer reports what was stored rather than what was
+// sent, so a caller that asked for an encrypted kubeconfig can tell whether it got one. Without this, a
+// build that does not know the field, or anything between the caller and this API that drops it, creates
+// a cluster whose kubeconfig VKE can read, and nobody notices until the first download.
+//
+// Empty when the cluster has no key or the row cannot be read: an answer never claims a key it has not
+// seen stored.
+func (a *appHandler) storedKubeconfigPublicKey(ctx context.Context, clusterUUID string) string {
+	cluster, err := a.appService.Repository().Cluster().GetClusterByUUID(ctx, clusterUUID)
+	if err != nil || cluster == nil {
+		return ""
+	}
+	return cluster.KubeconfigPublicKey
 }
 
 // ownCreateJob reports whether job is a create job of the project the caller was authorized for. The
@@ -342,18 +351,13 @@ func (a *appHandler) DestroyCluster(c *fiber.Ctx) error {
 	}
 	jobUUID := uuid.New().String()
 
-	// Never persist the raw OpenStack token in jobs.payload.
-	encKey := config.GlobalConfig.GetEncryptionConfig().Key
-	if encKey == "" {
-		return c.Status(fiber.StatusInternalServerError).JSON(
-			response.NewErrorResponseWithDetails(fmt.Errorf("VKE_ENCRYPTION_KEY must be set"), utils.FailedToDeleteClusterMsg, clusterID, "", ""))
+	// The worker never sees the caller's token. It deletes the cluster with a short-lived credential that
+	// is minted from this request's token, staged sealed, and expires in Keystone on its own.
+	if err := a.appService.Cluster().IssueDeleteCredential(ctx, authToken, clusterID); err != nil {
+		return c.Status(fiber.StatusUnprocessableEntity).JSON(
+			response.NewErrorResponseWithDetails(err, utils.FailedToDeleteClusterMsg, clusterID, "", projectUUID))
 	}
-	tokenEnc, encErr := utils.EncryptAESGCM(utils.DeriveKeySHA256(encKey), authToken)
-	if encErr != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(
-			response.NewErrorResponseWithDetails(encErr, utils.FailedToDeleteClusterMsg, clusterID, "", ""))
-	}
-	payload, marshalErr := json.Marshal(&request.DeleteClusterJobPayload{AuthTokenEnc: tokenEnc, ClusterID: clusterID})
+	payload, marshalErr := json.Marshal(&request.DeleteClusterJobPayload{ClusterID: clusterID})
 	if marshalErr != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(
 			response.NewErrorResponseWithDetails(marshalErr, utils.FailedToDeleteClusterMsg, clusterID, "", ""))
@@ -387,6 +391,10 @@ func (a *appHandler) DestroyCluster(c *fiber.Ctx) error {
 			response.NewErrorResponseWithDetails(pubErr, utils.FailedToDeleteClusterMsg, clusterID, "", ""))
 	}
 
+	// Only once the delete is queued: cut the cluster's own cloud access and drop VKE's staged copies.
+	// Best effort: the delete proceeds either way, and the service logs what could not be revoked.
+	_ = a.appService.Cluster().RevokeClusterCredentials(ctx, authToken, clusterID)
+
 	resp := &resource.DestroyCluster{
 		ClusterID:         clusterID,
 		ClusterDeleteDate: time.Now(),
@@ -396,8 +404,8 @@ func (a *appHandler) DestroyCluster(c *fiber.Ctx) error {
 }
 
 // enqueueDeleteJob stores job and returns the job UUID to publish. A delete job of the same cluster under the
-// same key is reused (keeping the worker lock) with this request's payload, since the worker authorizes with
-// the payload token. Any other job under the key has its key retired.
+// same key is reused (keeping the worker lock) with this request's payload; refreshing it also requeues a
+// job that had failed, e.g. because its delete credential expired. Any other job under the key has its key retired.
 func enqueueDeleteJob(ctx context.Context, jobs repository.IJobsRepository, job *model.Job) (string, error) {
 	const maxCreateAttempts = 2
 	var createErr error
@@ -435,6 +443,18 @@ func (a *appHandler) GetKubeConfig(c *fiber.Ctx) error {
 	resp, err := a.appService.Cluster().GetKubeConfig(ctx, authToken, clusterID)
 	if err != nil {
 		return failure(c, err, fiber.StatusUnprocessableEntity, utils.FailedToGetKubeconfigMsg, clusterID, "", "")
+	}
+
+	// A kubeconfig is a credential: keep it out of shared and browser caches.
+	c.Set("Cache-Control", "no-store")
+
+	if resp.Encryption == service.KubeconfigEncryptionAge {
+		// An armored age file for the cluster's kubeconfig public key; only the client can decrypt it,
+		// with the matching age identity.
+		c.Set("X-Kubeconfig-Encryption", service.KubeconfigEncryptionAge)
+		c.Set("Content-Disposition", fmt.Sprintf("attachment; filename=%s.age", resp.ClusterUUID))
+		c.Set("Content-Type", "application/octet-stream")
+		return c.SendString(resp.KubeConfig)
 	}
 
 	decodedKubeConfig, err := base64.StdEncoding.DecodeString(resp.KubeConfig)
@@ -633,6 +653,8 @@ func (a *appHandler) UpdateKubeconfig(c *fiber.Ctx) error {
 	}
 	resp, err := a.appService.Cluster().UpdateKubeConfig(ctx, authToken, clusterID, req)
 	if err != nil {
+		// The pusher (vke-cluster-agent after a certificate renewal) has to learn that nothing was
+		// stored; a 200 here would leave the cluster without a downloadable kubeconfig unnoticed.
 		return failure(c, err, fiber.StatusUnprocessableEntity, utils.FailedToUpdateKubeconfigMsg, clusterID, "", "")
 	}
 	return c.JSON(response.NewSuccessResponse(resp))
@@ -669,6 +691,36 @@ func (a *appHandler) GetClusterErrors(c *fiber.Ctx) error {
 	resp, err := a.appService.Cluster().GetClusterErrors(ctx, authToken, clusterID)
 	if err != nil {
 		return failure(c, err, fiber.StatusUnprocessableEntity, utils.FailedToGetClusterErrorsMsg, clusterID, "", "")
+	}
+	return c.JSON(response.NewSuccessResponse(resp))
+}
+
+// NodeBootstrap is called by vke-agent on a node that is starting. It is authenticated by the single-use
+// token from the node's user data, not by a Keystone token: the node has no other credential yet. The
+// request names no cluster. The token is the node's whole claim, and VKE knows which cluster it was
+// issued for; nothing about the cluster is said back unless the token is good.
+func (a *appHandler) NodeBootstrap(c *fiber.Ctx) error {
+	ctx := context.Background()
+
+	// The response carries the cluster's join token and, for the first master, an application credential.
+	c.Set("Cache-Control", "no-store")
+
+	token := strings.TrimSpace(c.Get("X-Bootstrap-Token"))
+	if token == "" {
+		return c.Status(fiber.StatusUnauthorized).JSON(
+			response.NewErrorResponseWithDetails(fiber.ErrUnauthorized, utils.UnauthorizedMsg, "", "", ""))
+	}
+
+	resp, err := a.appService.Cluster().RedeemNodeBootstrapToken(ctx, token)
+	if err != nil {
+		if errors.Is(err, service.ErrNodeBootstrapRejected) {
+			// Unknown, expired and already-used tokens are not told apart.
+			return c.Status(fiber.StatusUnauthorized).JSON(
+				response.NewErrorResponseWithDetails(fiber.ErrUnauthorized, utils.UnauthorizedMsg, "", "", ""))
+		}
+		// The token was not consumed; the node may try again.
+		return c.Status(fiber.StatusInternalServerError).JSON(
+			response.NewErrorResponseWithDetails(err, utils.FailedToBootstrapNodeMsg, "", "", ""))
 	}
 	return c.JSON(response.NewSuccessResponse(resp))
 }

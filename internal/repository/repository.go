@@ -15,6 +15,7 @@ type IRepository interface {
 	Resources() IResourcesRepository
 	Error() IErrorRepository
 	Jobs() IJobsRepository
+	Secrets() ISecretsRepository
 	StartDBTransaction(ctx context.Context) (*gorm.DB, error)
 	CommitDBTransaction(tx *gorm.DB) error
 }
@@ -28,9 +29,10 @@ type repository struct {
 	resources     IResourcesRepository
 	err           IErrorRepository
 	jobs          IJobsRepository
+	secrets       ISecretsRepository
 }
 
-func NewRepository(mi mysqldb.IMysqlInstance, cr IClusterRepository, ar IAuditLogRepository, kr IKubeconfigRepository, ng INodeGroupsRepository, rr IResourcesRepository, er IErrorRepository, jr IJobsRepository) IRepository {
+func NewRepository(mi mysqldb.IMysqlInstance, cr IClusterRepository, ar IAuditLogRepository, kr IKubeconfigRepository, ng INodeGroupsRepository, rr IResourcesRepository, er IErrorRepository, jr IJobsRepository, sr ISecretsRepository) IRepository {
 	return &repository{
 		mysqlInstance: mi,
 		cluster:       cr,
@@ -40,6 +42,7 @@ func NewRepository(mi mysqldb.IMysqlInstance, cr IClusterRepository, ar IAuditLo
 		resources:     rr,
 		err:           er,
 		jobs:          jr,
+		secrets:       sr,
 	}
 }
 
@@ -91,4 +94,8 @@ func (r *repository) Error() IErrorRepository {
 
 func (r *repository) Jobs() IJobsRepository {
 	return r.jobs
+}
+
+func (r *repository) Secrets() ISecretsRepository {
+	return r.secrets
 }

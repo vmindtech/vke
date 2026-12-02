@@ -1,0 +1,3 @@
+-- Nothing to undo. The baseline cannot tell whether it created these tables or found them already there, so
+-- stepping below version 0 leaves audit_log, clusters, errors, kubeconfigs, node_groups and resources in
+-- place. Drop the database to remove them.

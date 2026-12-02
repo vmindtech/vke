@@ -20,8 +20,8 @@ func computesConfig(t *testing.T) {
 	testutil.SetConfig(t, map[string]any{
 		"VKE_ENCRYPTION_KEY":         flowEncKey,
 		"IMAGE_REF":                  "img-1",
-		"ENDPOINT":                   "https://vke.example.com",
-		"ENVOY_ENDPOINT":             "https://envoy.example.com",
+		"VKE_API_ENDPOINT":           "https://vke.example.com",
+		"IDENTITY_ENDPOINT":          "https://identity.example.com",
 		"VKE_AGENT_VERSION":          "v1.0.0",
 		"CLUSTER_AUTOSCALER_VERSION": "v1.28.0",
 		"CLOUD_PROVIDER_VKE_VERSION": "v0.2.0",
@@ -68,6 +68,7 @@ func TestStepEnsureComputes_CreatesMasterOne(t *testing.T) {
 	svc, m := newClusterServiceForTest(t)
 	computesConfig(t)
 	testutil.ChdirRepoRoot(t) // rke2 template is read relative to the repo root
+	issued := expectBootstrapTokensIssued(t, m.secrets, nodeBootstrapRoleInit, 1)
 
 	m.resources.EXPECT().GetResourceByClusterUUID(gomock.Any(), "cid-1", "server_group_master").
 		Return([]model.Resource{{ResourceUUID: "srvgrp-m"}}, nil)
@@ -136,10 +137,16 @@ func TestStepEnsureComputes_CreatesMasterOne(t *testing.T) {
 	userData, err := base64.StdEncoding.DecodeString(created.Server.UserData)
 	require.NoError(t, err, "user data must be base64")
 	script := string(userData)
-	assert.Contains(t, script, "reg-token", "rke2 register token must be in cloud-init")
-	assert.Contains(t, script, "hash.vke.example.com")
-	assert.Contains(t, script, "ac-1")
-	assert.Contains(t, script, "app-secret", "decrypted app credential secret is embedded in user data")
+	// The first master's user data holds no join token, no application credential, no Keystone token
+	// and nothing about the cluster: it gets all of it from VKE in exchange for its single-use token.
+	require.Len(t, *issued, 1)
+	assertOnlyBootstrapTokenInUserData(t, script, (*issued)[0], "reg-token", "ac-1", "app-secret", "demo", "pubnet-1", "identity.example.com")
+	// What the node is waits with the token until the node asks.
+	assert.Equal(t, MasterServerType, (*issued)[0].AgentType)
+	assert.Equal(t, "hash.vke.example.com", (*issued)[0].ServerAddress)
+	assert.Equal(t, sgPortsRequest().KubernetesVersion, (*issued)[0].KubeVersion)
+	assert.Empty(t, (*issued)[0].NodeLabels)
+	assert.Empty(t, (*issued)[0].NodeTaints)
 
 	require.NotNil(t, updatedNG)
 	assert.Equal(t, NodeGroupActiveStatus, updatedNG.NodeGroupsStatus)

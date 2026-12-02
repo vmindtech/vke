@@ -6,9 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
-	"net/http/httputil"
 	"strings"
 
 	"github.com/sirupsen/logrus"
@@ -55,7 +53,7 @@ func (cs *computeService) CreateCompute(ctx context.Context, authToken string, r
 	if err != nil {
 		return resource.CreateComputeResponse{}, err
 	}
-	r, err := http.NewRequest("POST", fmt.Sprintf("%s/%s", config.GlobalConfig.GetEndpointsConfig().ComputeEndpoint, constants.ComputePath), bytes.NewBuffer(data))
+	r, err := newOpenStackRequest(authToken, openStackCompute, "POST", constants.ComputePath, bytes.NewBuffer(data))
 	if err != nil {
 		return resource.CreateComputeResponse{}, err
 	}
@@ -69,17 +67,14 @@ func (cs *computeService) CreateCompute(ctx context.Context, authToken string, r
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusAccepted {
-		b, err := httputil.DumpResponse(resp, true)
-		if err != nil {
-			log.Fatalln(err)
-		}
+		body := errorResponseBody(resp)
 		cs.logger.WithFields(logrus.Fields{
 			"status_code": resp.StatusCode,
 			"error_msg":   resp.Status,
-			"full":        string(b),
+			"body":        body,
 		}).Error("failed to create compute")
 
-		return resource.CreateComputeResponse{}, fmt.Errorf("failed to create compute, status code: %v, error msg: %v", resp.StatusCode, string(b))
+		return resource.CreateComputeResponse{}, fmt.Errorf("failed to create compute, status code: %v, error msg: %v", resp.StatusCode, body)
 	}
 
 	var respDecoder resource.CreateComputeResponse
@@ -100,7 +95,7 @@ func (cs *computeService) CreateServerGroup(ctx context.Context, authToken strin
 		return resource.ServerGroupResponse{}, err
 	}
 
-	r, err := http.NewRequest("POST", fmt.Sprintf("%s/%s", config.GlobalConfig.GetEndpointsConfig().ComputeEndpoint, constants.ServerGroupPath), bytes.NewBuffer(data))
+	r, err := newOpenStackRequest(authToken, openStackCompute, "POST", constants.ServerGroupPath, bytes.NewBuffer(data))
 	if err != nil {
 		cs.logger.WithError(err).Error("failed to create request")
 		return resource.ServerGroupResponse{}, err
@@ -137,7 +132,7 @@ func (cs *computeService) CreateServerGroup(ctx context.Context, authToken strin
 
 func (cs *computeService) DeleteServerGroup(ctx context.Context, authToken, clusterServerGroupUUID string) error {
 	token := strings.Clone(authToken)
-	r, err := http.NewRequest("DELETE", fmt.Sprintf("%s/%s/%s", config.GlobalConfig.GetEndpointsConfig().ComputeEndpoint, constants.ServerGroupPath, clusterServerGroupUUID), nil)
+	r, err := newOpenStackRequest(authToken, openStackCompute, "DELETE", fmt.Sprintf("%s/%s", constants.ServerGroupPath, clusterServerGroupUUID), nil)
 	if err != nil {
 		cs.logger.WithError(err).Error("failed to create request")
 		return err
@@ -161,7 +156,7 @@ func (cs *computeService) DeleteServerGroup(ctx context.Context, authToken, clus
 
 func (cs *computeService) DeletePort(ctx context.Context, authToken, portID string) error {
 	token := strings.Clone(authToken)
-	r, err := http.NewRequest("DELETE", fmt.Sprintf("%s/%s/%s", config.GlobalConfig.GetEndpointsConfig().NetworkEndpoint, constants.NetworkPort, portID), nil)
+	r, err := newOpenStackRequest(authToken, openStackNetwork, "DELETE", fmt.Sprintf("%s/%s", constants.NetworkPort, portID), nil)
 	if err != nil {
 		cs.logger.WithError(err).Error("failed to create request")
 		return err
@@ -188,7 +183,7 @@ func (cs *computeService) DeletePort(ctx context.Context, authToken, portID stri
 }
 func (cs *computeService) GetServerGroupMemberList(ctx context.Context, authToken, ServerGroupID string) (resource.GetServerGroupMemberListResponse, error) {
 	token := strings.Clone(authToken)
-	r, err := http.NewRequest("GET", fmt.Sprintf("%s/%s/%s", config.GlobalConfig.GetEndpointsConfig().ComputeEndpoint, constants.ServerGroupPath, ServerGroupID), nil)
+	r, err := newOpenStackRequest(authToken, openStackCompute, "GET", fmt.Sprintf("%s/%s", constants.ServerGroupPath, ServerGroupID), nil)
 	if err != nil {
 		cs.logger.WithError(err).Error("failed to create request")
 		return resource.GetServerGroupMemberListResponse{}, err
@@ -243,7 +238,7 @@ func (cs *computeService) GetServerGroupMemberList(ctx context.Context, authToke
 }
 func (cs *computeService) DeleteCompute(ctx context.Context, authToken, serverID string) error {
 	token := strings.Clone(authToken)
-	r, err := http.NewRequest("DELETE", fmt.Sprintf("%s/%s/%s", config.GlobalConfig.GetEndpointsConfig().ComputeEndpoint, constants.ComputePath, serverID), nil)
+	r, err := newOpenStackRequest(authToken, openStackCompute, "DELETE", fmt.Sprintf("%s/%s", constants.ComputePath, serverID), nil)
 	if err != nil {
 		cs.logger.WithError(err).Error("failed to create request")
 		return err
@@ -277,7 +272,7 @@ func (cs *computeService) GetCountOfServerFromServerGroup(ctx context.Context, a
 		cs.logger.Errorf("failed to check auth token, error: %v", err)
 		return 0, err
 	}
-	r, err := http.NewRequest("GET", fmt.Sprintf("%s/%s/%s", config.GlobalConfig.GetEndpointsConfig().ComputeEndpoint, constants.ServerGroupPath, serverGroupID), nil)
+	r, err := newOpenStackRequest(authToken, openStackCompute, "GET", fmt.Sprintf("%s/%s", constants.ServerGroupPath, serverGroupID), nil)
 	if err != nil {
 		cs.logger.WithError(err).Error("failed to create request")
 		return 0, err
@@ -334,7 +329,7 @@ func (cs *computeService) GetInstances(ctx context.Context, authToken, nodeGroup
 		return []resource.Servers{}, err
 	}
 
-	r, err := http.NewRequest("GET", fmt.Sprintf("%s/%s/%s", config.GlobalConfig.GetEndpointsConfig().ComputeEndpoint, constants.ServerGroupPath, nodeGroupUUID), nil)
+	r, err := newOpenStackRequest(authToken, openStackCompute, "GET", fmt.Sprintf("%s/%s", constants.ServerGroupPath, nodeGroupUUID), nil)
 	if err != nil {
 		cs.logger.WithError(err).Error("failed to create request")
 		return []resource.Servers{}, err
@@ -425,7 +420,7 @@ func (cs *computeService) GetInstances(ctx context.Context, authToken, nodeGroup
 }
 func (cs *computeService) GetInstancesDetail(ctx context.Context, authToken, id string) (resource.OpenstacServersResponse, error) {
 	token := strings.Clone(authToken)
-	r, err := http.NewRequest("GET", fmt.Sprintf("%s/%s/%s", config.GlobalConfig.GetEndpointsConfig().ComputeEndpoint, constants.ComputePath, id), nil)
+	r, err := newOpenStackRequest(authToken, openStackCompute, "GET", fmt.Sprintf("%s/%s", constants.ComputePath, id), nil)
 	if err != nil {
 		cs.logger.WithError(err).Error("failed to create request")
 		return resource.OpenstacServersResponse{}, err
@@ -485,7 +480,7 @@ func (cs *computeService) GetClusterFlavor(ctx context.Context, authToken string
 	var getFlavorsCluster []resource.Flavor
 	for _, nodeGroup := range getNodeGroups {
 
-		r, err := http.NewRequest("GET", fmt.Sprintf("%s/%s/%s", config.GlobalConfig.GetEndpointsConfig().ComputeEndpoint, constants.FlavorPath, nodeGroup.NodeFlavorUUID), nil)
+		r, err := newOpenStackRequest(authToken, openStackCompute, "GET", fmt.Sprintf("%s/%s", constants.FlavorPath, nodeGroup.NodeFlavorUUID), nil)
 		if err != nil {
 			cs.logger.WithError(err).Error("failed to create request")
 			return nil, err
@@ -532,7 +527,7 @@ func (cs *computeService) GetClusterFlavor(ctx context.Context, authToken string
 
 func (cs *computeService) GetServerGroup(ctx context.Context, authToken string, serverGroupID string) (resource.GetServerGroupResponse, error) {
 	token := strings.Clone(authToken)
-	r, err := http.NewRequest("GET", fmt.Sprintf("%s/%s/%s", config.GlobalConfig.GetEndpointsConfig().ComputeEndpoint, constants.ServerGroupPath, serverGroupID), nil)
+	r, err := newOpenStackRequest(authToken, openStackCompute, "GET", fmt.Sprintf("%s/%s", constants.ServerGroupPath, serverGroupID), nil)
 	if err != nil {
 		cs.logger.WithError(err).Error("failed to create request")
 		return resource.GetServerGroupResponse{}, err
@@ -569,7 +564,7 @@ func (cs *computeService) DeleteServer(ctx context.Context, authToken string, se
 		return err
 	}
 
-	r, err := http.NewRequest("DELETE", fmt.Sprintf("%s/%s/%s", config.GlobalConfig.GetEndpointsConfig().ComputeEndpoint, constants.ComputePath, serverID), nil)
+	r, err := newOpenStackRequest(authToken, openStackCompute, "DELETE", fmt.Sprintf("%s/%s", constants.ComputePath, serverID), nil)
 	if err != nil {
 		cs.logger.WithError(err).WithField("serverID", serverID).Error("failed to create server delete request")
 		return err
@@ -605,7 +600,7 @@ func (cs *computeService) DeleteServer(ctx context.Context, authToken string, se
 
 func (cs *computeService) GetServerVolumes(ctx context.Context, authToken, serverID string) ([]string, error) {
 	token := strings.Clone(authToken)
-	r, err := http.NewRequest("GET", fmt.Sprintf("%s/%s/%s/os-volume_attachments", config.GlobalConfig.GetEndpointsConfig().ComputeEndpoint, constants.ComputePath, serverID), nil)
+	r, err := newOpenStackRequest(authToken, openStackCompute, "GET", fmt.Sprintf("%s/%s/os-volume_attachments", constants.ComputePath, serverID), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -642,7 +637,7 @@ func (cs *computeService) GetServerVolumes(ctx context.Context, authToken, serve
 
 func (cs *computeService) DeleteVolume(ctx context.Context, authToken, volumeID string) error {
 	token := strings.Clone(authToken)
-	r, err := http.NewRequest("DELETE", fmt.Sprintf("%s/volumes/%s", config.GlobalConfig.GetEndpointsConfig().BlockStorageEndpoint, volumeID), nil)
+	r, err := newOpenStackRequest(authToken, openStackBlockStorage, "DELETE", fmt.Sprintf("volumes/%s", volumeID), nil)
 	if err != nil {
 		return err
 	}

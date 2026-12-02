@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -17,6 +16,7 @@ import (
 	"github.com/vmindtech/vke/internal/model"
 	"github.com/vmindtech/vke/internal/testutil"
 	"github.com/vmindtech/vke/pkg/constants"
+	"github.com/vmindtech/vke/pkg/utils"
 )
 
 // Mutable resource rows let a second invocation observe the first one's writes.
@@ -84,6 +84,7 @@ func TestPostKubeconfigComputes_CreateResumeAndAdopt(t *testing.T) {
 				wantNames = []string{"demo-default-wg-1", "demo-default-wg-2"}
 			}
 			m.compute.EXPECT().GetServerGroup(gomock.Any(), "tok", "srvgrp-m").Return(group, nil).Times(lookups)
+			issued := expectBootstrapTokensIssued(t, m.secrets, nodeBootstrapRoleJoin, len(wantNames))
 			groups := []model.NodeGroups{
 				{NodeGroupUUID: "deleted", NodeGroupsType: NodeGroupWorkerType, NodeGroupsStatus: constants.DeletedNodeGroupStatus},
 				{NodeGroupUUID: "other", NodeGroupsType: "other"},
@@ -104,14 +105,18 @@ func TestPostKubeconfigComputes_CreateResumeAndAdopt(t *testing.T) {
 				assert.True(t, volume.DeleteOnTermination)
 				data, err := base64.StdEncoding.DecodeString(got.Server.UserData)
 				require.NoError(t, err)
-				args := strings.Fields(string(data))
-				assert.Contains(t, args, "--initialize=false")
-				for _, value := range []string{"reg-token", "hash.vke.example.com", "ac-1", "app-secret", "v1.28.3"} {
-					assert.Contains(t, string(data), value)
-				}
+				// A joining node's user data holds its own single-use token and nothing about the
+				// cluster or the node. What the node is waits with the token until the node asks.
+				require.Len(t, *issued, len(createdNames))
+				node := (*issued)[len(createdNames)-1]
+				assertOnlyBootstrapTokenInUserData(t, string(data), node, "reg-token", "ac-1", "app-secret", "demo")
+				assert.Equal(t, "hash.vke.example.com", node.ServerAddress)
+				assert.Equal(t, "v1.28.3", node.KubeVersion)
 				var index int
 				if _, err := fmt.Sscanf(got.Server.Name, "demo-master-%d", &index); err == nil {
-					assert.Contains(t, args, "--rke2AgentType=server")
+					assert.Equal(t, MasterServerType, node.AgentType)
+					assert.Empty(t, node.NodeLabels)
+					assert.Empty(t, node.NodeTaints)
 					assert.Equal(t, "flavor-m", got.Server.FlavorRef)
 					assert.Equal(t, "srvgrp-m", got.SchedulerHints.Group)
 					assert.Equal(t, fmt.Sprintf("port-m%d", index), got.Server.Networks[0].Port)
@@ -120,15 +125,14 @@ func TestPostKubeconfigComputes_CreateResumeAndAdopt(t *testing.T) {
 				} else {
 					_, err := fmt.Sscanf(got.Server.Name, "demo-default-wg-%d", &index)
 					require.NoError(t, err)
-					assert.Contains(t, args, "--rke2AgentType=agent")
+					assert.Equal(t, WorkerServerType, node.AgentType)
 					assert.Equal(t, "flavor-w", got.Server.FlavorRef)
 					assert.Equal(t, "srvgrp-w", got.SchedulerHints.Group)
 					assert.Equal(t, fmt.Sprintf("port-w%d", index), got.Server.Networks[0].Port)
 					assert.Equal(t, []request.SecurityGroups{{Name: "sg-w"}, {Name: "sg-s"}}, got.Server.SecurityGroups)
 					assert.Equal(t, req.WorkerDiskSizeGB, volume.VolumeSize)
-					for _, value := range []string{"team=platform", "env=test", "dedicated=workers:NoSchedule"} {
-						assert.Contains(t, string(data), value)
-					}
+					assert.Equal(t, "team=platform,env=test", node.NodeLabels)
+					assert.Contains(t, node.NodeTaints, "dedicated=workers:NoSchedule")
 				}
 				return resource.CreateComputeResponse{}, nil
 			}).Times(len(wantNames))
@@ -183,11 +187,13 @@ func TestPostKubeconfigComputes_FailuresStopFinalization(t *testing.T) {
 				rows["server_group_worker"] = nil
 				want = "server groups not ready"
 			case "encryption key":
+				// the join token is the only sealed value this step opens
+				cluster.ClusterRegisterToken = utils.SealedPrefix + "c2VhbGVk"
 				testutil.SetConfig(t, map[string]any{"VKE_ENCRYPTION_KEY": ""})
 				want = "VKE_ENCRYPTION_KEY"
 			case "decrypt":
-				cluster.ApplicationCredentialSecretEnc = "bad"
-				want = ""
+				cluster.ClusterRegisterToken = utils.SealedPrefix + "bad"
+				want = "open cluster register token"
 			case "security groups":
 				rows["security_group_worker"] = nil
 				want = "security groups not ready"
@@ -202,6 +208,7 @@ func TestPostKubeconfigComputes_FailuresStopFinalization(t *testing.T) {
 				m.compute.EXPECT().GetServerGroup(gomock.Any(), "tok", "srvgrp-m").Return(resource.GetServerGroupResponse{}, lookupErr)
 			case "master create":
 				m.compute.EXPECT().GetServerGroup(gomock.Any(), "tok", "srvgrp-m").Return(resource.GetServerGroupResponse{}, nil)
+				expectBootstrapTokensIssued(t, m.secrets, nodeBootstrapRoleJoin, 1)
 				m.compute.EXPECT().CreateCompute(gomock.Any(), "tok", gomock.Any()).Return(resource.CreateComputeResponse{}, boom)
 			default:
 				rows["server_master"] = append(rows["server_master"], model.Resource{ResourceUUID: "demo-master-2"}, model.Resource{ResourceUUID: "demo-master-3"})
@@ -226,6 +233,7 @@ func TestPostKubeconfigComputes_FailuresStopFinalization(t *testing.T) {
 				}
 				m.nodeGroupsRepo.EXPECT().GetNodeGroupsByClusterUUID(gomock.Any(), "cid-1", "", "").Return([]model.NodeGroups{group}, readErr).Times(reads)
 				if scenario == "worker create" {
+					expectBootstrapTokensIssued(t, m.secrets, nodeBootstrapRoleJoin, 1)
 					m.compute.EXPECT().CreateCompute(gomock.Any(), "tok", gomock.Any()).Return(resource.CreateComputeResponse{}, boom)
 				}
 			}

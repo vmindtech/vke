@@ -94,6 +94,7 @@ func TestRunDestroyCluster_FullMachineWithResources(t *testing.T) {
 		assert.Equal(t, constants.DeleteStateCompleted, stored.DeleteState)
 		return nil
 	})
+	expectDestroyScrub(m, true)
 	require.NoError(t, svc.RunDestroyCluster(context.Background(), "caller-tok", "cid-1"))
 	assert.Equal(t, []string{constants.DeleteStateLoadBalancer, constants.DeleteStateDNS, constants.DeleteStateFloatingIP, constants.DeleteStateNodes, constants.DeleteStateSecurityGroups, constants.DeleteStateCredentials, constants.DeleteStateCompleted}, states)
 	assert.Equal(t, DeletedClusterStatus, stored.ClusterStatus)

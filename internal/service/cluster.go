@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,7 +20,6 @@ import (
 	"github.com/vmindtech/vke/internal/repository"
 	"github.com/vmindtech/vke/pkg/constants"
 	"github.com/vmindtech/vke/pkg/ctxutil"
-	"github.com/vmindtech/vke/pkg/utils"
 	"gorm.io/gorm"
 )
 
@@ -44,6 +42,10 @@ var ErrClusterNameAlreadyExists = errors.New(constants.ErrClusterNameAlreadyExis
 
 // ErrDestroyClusterPermanent is a non-retryable CLUSTER_DELETE failure (missing credentials, bad config).
 var ErrDestroyClusterPermanent = errors.New(constants.ErrDestroyClusterPermanent)
+
+// ErrProvisionCredentialUnavailable is a non-retryable CLUSTER_CREATE failure: the short-lived credential
+// the worker builds the cluster with has expired, was revoked, or is no longer staged.
+var ErrProvisionCredentialUnavailable = errors.New(constants.ErrProvisionCredentialUnavailable)
 
 // Octavia LB child resources (resources.resource_type), for idempotent create + pool member tracking.
 const (
@@ -72,7 +74,17 @@ type IClusterService interface {
 	GetCluster(ctx context.Context, authToken, clusterID string) (resource.GetClusterResponse, error)
 	GetClusterDetails(ctx context.Context, authToken, clusterID string) (resource.GetClusterDetailsResponse, error)
 	GetClustersByProjectId(ctx context.Context, authToken, projectID string) ([]resource.GetClusterResponse, error)
-	RunDestroyCluster(ctx context.Context, authToken string, clusterID string) error
+	// IssueDeleteCredential authorizes the caller for the cluster's project and stages the short-lived
+	// credential the worker deletes the cluster with. Call it before enqueueing the delete job.
+	IssueDeleteCredential(ctx context.Context, authToken, clusterID string) error
+	// RevokeClusterCredentials removes the cluster's create-time credentials (in-cluster and provision) from
+	// Keystone with the caller's token and drops VKE's staged copies. Call it once the delete job is queued.
+	RevokeClusterCredentials(ctx context.Context, authToken, clusterID string) error
+	RunDestroyCluster(ctx context.Context, legacyCallerToken string, clusterID string) error
+	// RedeemNodeBootstrapToken exchanges the single-use token from a new node's user data for what the
+	// node needs to join: its join secrets and what it is. The token is the whole request; it names the
+	// cluster by itself. ErrNodeBootstrapRejected means the token is not valid.
+	RedeemNodeBootstrapToken(ctx context.Context, token string) (resource.NodeBootstrapResponse, error)
 	UpdateCluster(ctx context.Context, authToken, clusterID string, req request.UpdateClusterRequest) (resource.UpdateClusterResponse, error)
 	GetClusterErrors(ctx context.Context, authToken, clusterID string) ([]resource.GetClusterErrorsResponse, error)
 	GetKubeConfig(ctx context.Context, authToken, clusterID string) (resource.GetKubeConfigResponse, error)
@@ -135,6 +147,10 @@ func (c *clusterService) InitCreateCluster(ctx context.Context, authToken string
 	// Before the name check: whether a cluster name exists in a project is only a member's business.
 	token := strings.Clone(authToken)
 	if err := c.identityService.CheckAuthToken(ctx, token, req.ProjectID); err != nil {
+		c.logger.WithError(err).WithFields(logrus.Fields{
+			"clusterUUID": clusterUUID,
+			"projectID":   req.ProjectID,
+		}).Error("InitCreateCluster: auth token check failed")
 		return err
 	}
 
@@ -148,9 +164,25 @@ func (c *clusterService) InitCreateCluster(ctx context.Context, authToken string
 
 	request.NormalizeCreateClusterRequest(req)
 
-	if strings.TrimSpace(req.WorkerInstanceFlavorUUID) == "" || strings.TrimSpace(req.MasterInstanceFlavorUUID) == "" {
-		return fmt.Errorf("workerInstanceFlavorUUID and masterInstanceFlavorUUID are required (got worker=%q master=%q)", req.WorkerInstanceFlavorUUID, req.MasterInstanceFlavorUUID)
+	// The version is passed to every node of the cluster; see node_values.go.
+	if !safeKubernetesVersion(req.KubernetesVersion) {
+		c.logger.WithField("clusterUUID", clusterUUID).Error("InitCreateCluster: kubernetes version rejected")
+		return ErrInvalidKubernetesVersion
 	}
+
+	if strings.TrimSpace(req.WorkerInstanceFlavorUUID) == "" || strings.TrimSpace(req.MasterInstanceFlavorUUID) == "" {
+		err := fmt.Errorf("workerInstanceFlavorUUID and masterInstanceFlavorUUID are required (got worker=%q master=%q)", req.WorkerInstanceFlavorUUID, req.MasterInstanceFlavorUUID)
+		c.logger.WithError(err).WithField("clusterUUID", clusterUUID).Error("InitCreateCluster: missing flavors")
+		return err
+	}
+
+	// Validated before anything is created: a cluster must not come up with a key nobody can use.
+	kubeconfigPublicKey, err := normalizeKubeconfigPublicKey(req.KubeconfigPublicKey)
+	if err != nil {
+		c.logger.WithError(err).WithField("clusterUUID", clusterUUID).Error("InitCreateCluster: kubeconfig public key rejected")
+		return err
+	}
+	req.KubeconfigPublicKey = kubeconfigPublicKey
 
 	subnetIdsJSON, err := json.Marshal(req.SubnetIDs)
 	if err != nil {
@@ -162,48 +194,104 @@ func (c *clusterService) InitCreateCluster(ctx context.Context, authToken string
 		return err
 	}
 
-	createApplicationCredentialResp, err := c.identityService.CreateApplicationCredential(ctx, clusterUUID, token)
-	if err != nil {
+	// Checked before anything is created in Keystone: without the key the credentials could not be staged.
+	if _, err := sealingKey(); err != nil {
 		return err
 	}
 
-	encKey := config.GlobalConfig.GetEncryptionConfig().Key
-	if encKey == "" {
-		return fmt.Errorf("VKE_ENCRYPTION_KEY must be set")
-	}
-	// derive 32 bytes from config (sha256 for simplicity/compat)
-	derived := sha256Sum(encKey)
-	secretEnc, err := utils.EncryptAESGCM(derived, createApplicationCredentialResp.Credential.Secret)
+	// Two credentials, one job each. The in-cluster credential (cloud provider, autoscaler) lives as long
+	// as the cluster and ends up only inside it. The provision credential is what the worker builds the
+	// cluster with; Keystone expires it, so VKE never holds a standing credential for the project.
+	clusterCred, err := c.identityService.CreateApplicationCredential(ctx, clusterUUID, token)
 	if err != nil {
+		c.logger.WithError(err).WithFields(logrus.Fields{
+			"clusterUUID": clusterUUID,
+			"projectID":   req.ProjectID,
+		}).Error("InitCreateCluster: create application credential failed")
+		return err
+	}
+	createdCredentialIDs := []string{clusterCred.Credential.ID}
+	// Until the cluster row exists nothing references these credentials, so a failure below removes them
+	// with the caller's token instead of leaving them behind in Keystone.
+	rollback := func() {
+		for _, id := range createdCredentialIDs {
+			if delErr := c.identityService.DeleteApplicationCredential(ctx, strings.Clone(token), id); delErr != nil {
+				c.logger.WithError(delErr).WithFields(logrus.Fields{
+					"clusterUUID":             clusterUUID,
+					"applicationCredentialID": id,
+				}).Warn("InitCreateCluster: failed to remove application credential after a failed create")
+			}
+		}
+		if delErr := c.repository.Secrets().DeleteSecrets(ctx, clusterUUID); delErr != nil {
+			c.logger.WithError(delErr).WithField("clusterUUID", clusterUUID).Warn("InitCreateCluster: failed to remove staged credentials after a failed create")
+		}
+	}
+
+	provisionExpiry := time.Now().Add(config.GlobalConfig.GetCredentialConfig().ProvisionTTL)
+	provisionCred, err := c.identityService.CreateExpiringApplicationCredential(ctx, token,
+		provisionCredentialName(clusterUUID), "Short-lived credential VKE uses to provision the cluster", provisionExpiry)
+	if err != nil {
+		c.logger.WithError(err).WithFields(logrus.Fields{
+			"clusterUUID": clusterUUID,
+			"projectID":   req.ProjectID,
+		}).Error("InitCreateCluster: create provision credential failed")
+		rollback()
+		return err
+	}
+	createdCredentialIDs = append(createdCredentialIDs, provisionCred.Credential.ID)
+
+	// Both secrets are staged only for the duration of the create job and scrubbed when it ends.
+	if err := c.stageCredential(ctx, clusterUUID, SecretPurposeProvision, provisionCred.Credential.ID, provisionCred.Credential.Secret, provisionExpiry); err != nil {
+		rollback()
+		return fmt.Errorf("stage provision credential: %w", err)
+	}
+	if err := c.stageCredential(ctx, clusterUUID, SecretPurposeCluster, clusterCred.Credential.ID, clusterCred.Credential.Secret, provisionExpiry); err != nil {
+		rollback()
+		return fmt.Errorf("stage cluster credential: %w", err)
+	}
+
+	registerToken, err := sealForCluster(clusterUUID, sealPurposeRegisterToken, uuid.New().String())
+	if err != nil {
+		rollback()
+		return err
+	}
+	agentToken, err := sealForCluster(clusterUUID, sealPurposeAgentToken, uuid.New().String())
+	if err != nil {
+		rollback()
 		return err
 	}
 
-	// track app credential resource
+	// track app credential resources
 	_ = c.repository.Resources().CreateResource(ctx, &model.Resource{
 		ClusterUUID:  clusterUUID,
-		ResourceType: "application_credential",
-		ResourceUUID: createApplicationCredentialResp.Credential.ID,
+		ResourceType: resAppCredential,
+		ResourceUUID: clusterCred.Credential.ID,
+	})
+	_ = c.repository.Resources().CreateResource(ctx, &model.Resource{
+		ClusterUUID:  clusterUUID,
+		ResourceType: resAppCredentialProvision,
+		ResourceUUID: provisionCred.Credential.ID,
 	})
 
 	clusterModel := &model.Cluster{
-		ClusterUUID:                    clusterUUID,
-		ClusterName:                    req.ClusterName,
-		ClusterCreateDate:              time.Now(),
-		ClusterVersion:                 req.KubernetesVersion,
-		ClusterStatus:                  CreatingClusterStatus,
-		ClusterProjectUUID:             req.ProjectID,
-		ClusterSubnets:                 subnetIdsJSON,
-		CreateRequest:                  createReqJSON,
-		ClusterNodeKeypairName:         req.NodeKeyPairName,
-		ClusterAPIAccess:               req.ClusterAPIAccess,
-		ClusterSubdomainHash:           uuid.New().String(),
-		ClusterRegisterToken:           uuid.New().String(),
-		ClusterAgentToken:              uuid.New().String(),
-		ApplicationCredentialID:        createApplicationCredentialResp.Credential.ID,
-		ApplicationCredentialSecretEnc: secretEnc,
-		CreateState:                    constants.CreateStateInitial,
-		DeleteState:                    constants.DeleteStateInitial,
-		ClusterCertificateExpireDate:   time.Now().AddDate(0, 0, 365),
+		ClusterUUID:                  clusterUUID,
+		ClusterName:                  req.ClusterName,
+		ClusterCreateDate:            time.Now(),
+		ClusterVersion:               req.KubernetesVersion,
+		ClusterStatus:                CreatingClusterStatus,
+		ClusterProjectUUID:           req.ProjectID,
+		ClusterSubnets:               subnetIdsJSON,
+		CreateRequest:                createReqJSON,
+		ClusterNodeKeypairName:       req.NodeKeyPairName,
+		ClusterAPIAccess:             req.ClusterAPIAccess,
+		ClusterSubdomainHash:         uuid.New().String(),
+		ClusterRegisterToken:         registerToken,
+		ClusterAgentToken:            agentToken,
+		ApplicationCredentialID:      clusterCred.Credential.ID,
+		KubeconfigPublicKey:          kubeconfigPublicKey,
+		CreateState:                  constants.CreateStateInitial,
+		DeleteState:                  constants.DeleteStateInitial,
+		ClusterCertificateExpireDate: time.Now().AddDate(0, 0, 365),
 	}
 
 	if err := c.CreateAuditLog(ctx, clusterUUID, req.ProjectID, "Cluster Create"); err != nil {
@@ -211,14 +299,11 @@ func (c *clusterService) InitCreateCluster(ctx context.Context, authToken string
 		c.logger.WithError(err).WithField("clusterUUID", clusterUUID).Error("failed to create audit log")
 	}
 
-	return c.repository.Cluster().CreateCluster(ctx, clusterModel)
-}
-
-// sha256Sum returns 32 bytes from key string.
-func sha256Sum(s string) []byte {
-	h := sha256.New()
-	_, _ = h.Write([]byte(s))
-	return h.Sum(nil)
+	if err := c.repository.Cluster().CreateCluster(ctx, clusterModel); err != nil {
+		rollback()
+		return err
+	}
+	return nil
 }
 
 // RunCreateCluster executes the persisted create_state machine for a cluster. It is invoked by the RabbitMQ
@@ -243,27 +328,35 @@ func (c *clusterService) RunCreateCluster(ctx context.Context, clusterUUID strin
 		return nil
 	}
 
-	encKey := config.GlobalConfig.GetEncryptionConfig().Key
-	if encKey == "" {
-		return fmt.Errorf("VKE_ENCRYPTION_KEY must be set")
-	}
-	derived := sha256Sum(encKey)
-	appSecret, err := utils.DecryptAESGCM(derived, cluster.ApplicationCredentialSecretEnc)
+	credentialID, credentialSecret, err := c.provisionCredential(ctx, cluster)
 	if err != nil {
+		if errors.Is(err, ErrNoStagedCredential) {
+			c.logClusterErrorFiltered(ctx, clusterUUID, constants.ErrAuthTokenCheckFailed, "cluster_creation", err)
+			_ = c.repository.Cluster().UpdateCluster(ctx, &model.Cluster{ClusterUUID: clusterUUID, ClusterStatus: ErrorClusterStatus})
+			return fmt.Errorf("%w: %w", ErrProvisionCredentialUnavailable, err)
+		}
 		return err
 	}
-	token, err := c.identityService.AuthenticateWithApplicationCredential(ctx, cluster.ApplicationCredentialID, appSecret)
+	token, err := c.identityService.AuthenticateWithApplicationCredential(ctx, credentialID, credentialSecret)
 	if err != nil {
-		c.logClusterErrorWithDetails(ctx, clusterUUID, constants.ErrAuthTokenCheckFailed, "cluster_creation", err.Error())
+		c.logClusterErrorFiltered(ctx, clusterUUID, constants.ErrAuthTokenCheckFailed, "cluster_creation", err)
 		_ = c.repository.Cluster().UpdateCluster(ctx, &model.Cluster{ClusterUUID: clusterUUID, ClusterStatus: ErrorClusterStatus})
+		if errors.Is(err, ErrApplicationCredentialRejected) {
+			// Expired or revoked: retrying the job with the same credential cannot succeed.
+			return fmt.Errorf("%w: %w", ErrProvisionCredentialUnavailable, err)
+		}
 		return err
 	}
 	// Every step below builds with this token, so it gets the same check as a caller's: scoped to the
 	// cluster's own project and a member of it. A credential that belongs to another project (rows created
 	// before tokens were checked for membership) must never provision into that project under this cluster.
 	if err := c.identityService.CheckAuthToken(ctx, strings.Clone(token), cluster.ClusterProjectUUID); err != nil {
-		c.logClusterErrorWithDetails(ctx, clusterUUID, constants.ErrAuthTokenCheckFailed, "cluster_creation", err.Error())
+		c.logClusterErrorFiltered(ctx, clusterUUID, constants.ErrAuthTokenCheckFailed, "cluster_creation", err)
 		_ = c.repository.Cluster().UpdateCluster(ctx, &model.Cluster{ClusterUUID: clusterUUID, ClusterStatus: ErrorClusterStatus})
+		if errors.Is(err, ErrAuthTokenRejected) {
+			// Not a member of the cluster's project: retrying with the same credential cannot change that.
+			return fmt.Errorf("%w: %w", ErrProvisionCredentialUnavailable, err)
+		}
 		return err
 	}
 
@@ -341,6 +434,8 @@ func (c *clusterService) RunCreateCluster(ctx context.Context, clusterUUID strin
 			stepErr = c.stepEnsureKubeconfigAndFinalize(ctx, token, &createReq, cluster)
 			if stepErr == nil {
 				_ = c.repository.Cluster().UpdateCluster(ctx, &model.Cluster{ClusterUUID: clusterUUID, CreateState: constants.CreateStateCompleted, ClusterStatus: ActiveClusterStatus})
+				// The cluster is built: VKE drops its copies of the create-time credentials.
+				c.scrubCreateSecrets(ctx, cluster)
 				return nil
 			}
 		default:
@@ -1780,15 +1875,14 @@ func (c *clusterService) stepEnsureComputes(ctx context.Context, authToken strin
 		}
 	}
 
-	// decrypt app cred secret for template
-	encKey := config.GlobalConfig.GetEncryptionConfig().Key
-	if encKey == "" {
-		return fmt.Errorf("VKE_ENCRYPTION_KEY must be set")
-	}
-	derived := sha256Sum(encKey)
-	appSecret, err := utils.DecryptAESGCM(derived, cluster.ApplicationCredentialSecretEnc)
-	if err != nil {
+	// The first master gets the in-cluster credential and the join token from VKE when it redeems its
+	// bootstrap token; neither is written into user data. They are opened here only so the step fails
+	// before a server is created that could never join.
+	if _, err := c.clusterCredentialSecret(ctx, cluster); err != nil {
 		return err
+	}
+	if _, err := openClusterToken(cluster.ClusterUUID, sealPurposeRegisterToken, cluster.ClusterRegisterToken); err != nil {
+		return fmt.Errorf("open cluster register token: %w", err)
 	}
 
 	masterSGs, _ := c.repository.Resources().GetResourceByClusterUUID(ctx, cluster.ClusterUUID, "security_group_master")
@@ -1842,26 +1936,18 @@ func (c *clusterService) stepEnsureComputes(ctx context.Context, authToken strin
 			return fmt.Errorf("computes: no network_port_master for master-1")
 		}
 		portIdx := 0
-		rke2InitScript, err := GenerateUserDataFromTemplate("true",
-			MasterServerType,
-			cluster.ClusterRegisterToken,
-			cluster.ClusterEndpoint,
-			req.KubernetesVersion,
-			req.ClusterName,
-			cluster.ClusterUUID,
-			req.ProjectID,
+		bootstrapToken, err := issueNodeBootstrapToken(ctx, c.repository, cluster.ClusterUUID, nodeBootstrapRoleInit, nodeBootstrapSpec{
+			AgentType:     MasterServerType,
+			KubeVersion:   req.KubernetesVersion,
+			ServerAddress: cluster.ClusterEndpoint,
+		})
+		if err != nil {
+			return err
+		}
+		rke2InitScript, err := GenerateUserDataFromTemplate(
 			config.GlobalConfig.GetWebConfig().Endpoint,
-			authToken,
 			config.GlobalConfig.GetVkeAgentConfig().VkeAgentVersion,
-			"",
-			"",
-			fmt.Sprintf("%s/v3/", config.GlobalConfig.GetEndpointsConfig().EnvoyEndpoint),
-			config.GlobalConfig.GetVkeAgentConfig().ClusterAutoscalerVersion,
-			config.GlobalConfig.GetVkeAgentConfig().CloudProviderVkeVersion,
-			cluster.ApplicationCredentialID,
-			appSecret,
-			config.GlobalConfig.GetVkeAgentConfig().ClusterAgentVersion,
-			config.GlobalConfig.GetPublicNetworkIDConfig().PublicNetworkID,
+			bootstrapToken,
 		)
 		if err != nil {
 			return err
@@ -1956,14 +2042,10 @@ func (c *clusterService) stepEnsurePostKubeconfigComputes(ctx context.Context, a
 		}
 	}
 
-	encKey := config.GlobalConfig.GetEncryptionConfig().Key
-	if encKey == "" {
-		return fmt.Errorf("VKE_ENCRYPTION_KEY must be set")
-	}
-	derived := sha256Sum(encKey)
-	appSecret, err := utils.DecryptAESGCM(derived, cluster.ApplicationCredentialSecretEnc)
-	if err != nil {
-		return err
+	// Joining nodes get the join token from VKE when they redeem their bootstrap token. It is opened
+	// here only so the step fails before servers are created that could never join.
+	if _, err := openClusterToken(cluster.ClusterUUID, sealPurposeRegisterToken, cluster.ClusterRegisterToken); err != nil {
+		return fmt.Errorf("open cluster register token: %w", err)
 	}
 
 	masterSGs, _ := c.repository.Resources().GetResourceByClusterUUID(ctx, cluster.ClusterUUID, "security_group_master")
@@ -2014,26 +2096,18 @@ func (c *clusterService) stepEnsurePostKubeconfigComputes(ctx context.Context, a
 			masterNames[wantName] = struct{}{}
 			continue
 		}
-		rke2InitScript, err := GenerateUserDataFromTemplate("false",
-			MasterServerType,
-			cluster.ClusterRegisterToken,
-			cluster.ClusterEndpoint,
-			req.KubernetesVersion,
-			req.ClusterName,
-			cluster.ClusterUUID,
-			req.ProjectID,
+		bootstrapToken, err := issueNodeBootstrapToken(ctx, c.repository, cluster.ClusterUUID, nodeBootstrapRoleJoin, nodeBootstrapSpec{
+			AgentType:     MasterServerType,
+			KubeVersion:   req.KubernetesVersion,
+			ServerAddress: cluster.ClusterEndpoint,
+		})
+		if err != nil {
+			return err
+		}
+		rke2InitScript, err := GenerateUserDataFromTemplate(
 			config.GlobalConfig.GetWebConfig().Endpoint,
-			authToken,
 			config.GlobalConfig.GetVkeAgentConfig().VkeAgentVersion,
-			"",
-			"",
-			fmt.Sprintf("%s/v3/", config.GlobalConfig.GetEndpointsConfig().EnvoyEndpoint),
-			config.GlobalConfig.GetVkeAgentConfig().ClusterAutoscalerVersion,
-			config.GlobalConfig.GetVkeAgentConfig().CloudProviderVkeVersion,
-			cluster.ApplicationCredentialID,
-			appSecret,
-			config.GlobalConfig.GetVkeAgentConfig().ClusterAgentVersion,
-			config.GlobalConfig.GetPublicNetworkIDConfig().PublicNetworkID,
+			bootstrapToken,
 		)
 		if err != nil {
 			return err
@@ -2104,26 +2178,20 @@ func (c *clusterService) stepEnsurePostKubeconfigComputes(ctx context.Context, a
 	}
 
 	for i := len(existingWorkers); i < req.WorkerNodeGroupMinSize && i < len(workerPorts); i++ {
-		workerInitScript, err := GenerateUserDataFromTemplate("false",
-			WorkerServerType,
-			cluster.ClusterRegisterToken,
-			cluster.ClusterEndpoint,
-			req.KubernetesVersion,
-			req.ClusterName,
-			cluster.ClusterUUID,
-			req.ProjectID,
+		bootstrapToken, err := issueNodeBootstrapToken(ctx, c.repository, cluster.ClusterUUID, nodeBootstrapRoleJoin, nodeBootstrapSpec{
+			AgentType:     WorkerServerType,
+			KubeVersion:   req.KubernetesVersion,
+			ServerAddress: cluster.ClusterEndpoint,
+			Labels:        workerNodeGroupLabelsCSV,
+			Taints:        workerNodeGroupTaintsCSV,
+		})
+		if err != nil {
+			return err
+		}
+		workerInitScript, err := GenerateUserDataFromTemplate(
 			config.GlobalConfig.GetWebConfig().Endpoint,
-			authToken,
 			config.GlobalConfig.GetVkeAgentConfig().VkeAgentVersion,
-			workerNodeGroupLabelsCSV,
-			workerNodeGroupTaintsCSV,
-			fmt.Sprintf("%s/v3/", config.GlobalConfig.GetEndpointsConfig().EnvoyEndpoint),
-			config.GlobalConfig.GetVkeAgentConfig().ClusterAutoscalerVersion,
-			config.GlobalConfig.GetVkeAgentConfig().CloudProviderVkeVersion,
-			cluster.ApplicationCredentialID,
-			appSecret,
-			config.GlobalConfig.GetVkeAgentConfig().ClusterAgentVersion,
-			config.GlobalConfig.GetPublicNetworkIDConfig().PublicNetworkID,
+			bootstrapToken,
 		)
 		if err != nil {
 			return err
@@ -2317,9 +2385,13 @@ func (c *clusterService) logClusterError(ctx context.Context, clusterUUID, error
 		clusterUUID = "unknown"
 	}
 
+	// The row is written after the request has returned. Fiber hands out URL parameters and form values
+	// as views into a buffer the next request reuses, so both strings are copied here: a view would be
+	// read at insert time, and the row would be filed under the cluster ID the next request carried,
+	// which may belong to another project.
 	errorRecord := &model.Error{
-		ClusterUUID:  clusterUUID,
-		ErrorMessage: errorMessage,
+		ClusterUUID:  strings.Clone(clusterUUID),
+		ErrorMessage: strings.Clone(errorMessage),
 		CreatedAt:    time.Now(),
 	}
 
@@ -2395,7 +2467,9 @@ func (c *clusterService) GetCluster(ctx context.Context, authToken, clusterID st
 		c.logger.WithFields(logrus.Fields{
 			"clusterUUID": clusterID,
 		}).Error("failed to get cluster")
-		return resource.GetClusterResponse{}, nil
+		// Never an empty success: the caller has not been authorized, and "not found" must not look
+		// like a cluster without fields.
+		return resource.GetClusterResponse{}, fmt.Errorf("failed to get cluster")
 	}
 
 	if cluster.ClusterProjectUUID == "" {
@@ -2441,7 +2515,7 @@ func (c *clusterService) GetClusterDetails(ctx context.Context, authToken, clust
 		c.logger.WithFields(logrus.Fields{
 			"clusterUUID": clusterID,
 		}).Error("failed to get cluster")
-		return resource.GetClusterDetailsResponse{}, nil
+		return resource.GetClusterDetailsResponse{}, fmt.Errorf("failed to get cluster")
 	}
 
 	if cluster.ClusterProjectUUID == "" {
@@ -2480,6 +2554,7 @@ func (c *clusterService) GetClusterDetails(ctx context.Context, authToken, clust
 		ClusterEndpoint:              cluster.ClusterEndpoint,
 		ClusterAPIAccess:             cluster.ClusterAPIAccess,
 		ClusterCertificateExpireDate: cluster.ClusterCertificateExpireDate,
+		KubeconfigPublicKey:          cluster.KubeconfigPublicKey,
 	}
 
 	nodeGroups, err := c.nodeGroupsService.GetNodeGroupsByClusterUUID(ctx, cluster.ClusterUUID)
@@ -2563,14 +2638,113 @@ func (c *clusterService) GetClustersByProjectId(ctx context.Context, authToken, 
 	return clustersResp, nil
 }
 
+// loadClusterForCaller loads the cluster and checks the caller's token against its project.
+func (c *clusterService) loadClusterForCaller(ctx context.Context, authToken, clusterID string) (*model.Cluster, error) {
+	cluster, err := c.repository.Cluster().GetClusterByUUID(ctx, clusterID)
+	if err != nil {
+		return nil, err
+	}
+	if cluster == nil || strings.TrimSpace(cluster.ClusterProjectUUID) == "" {
+		return nil, fmt.Errorf("failed to get cluster")
+	}
+	if err := c.identityService.CheckAuthToken(ctx, strings.Clone(authToken), cluster.ClusterProjectUUID); err != nil {
+		return nil, err
+	}
+	return cluster, nil
+}
+
+func (c *clusterService) IssueDeleteCredential(ctx context.Context, authToken, clusterID string) error {
+	cluster, err := c.loadClusterForCaller(ctx, authToken, clusterID)
+	if err != nil {
+		c.logger.WithError(err).WithField("clusterUUID", clusterID).Error("IssueDeleteCredential: caller is not authorized for the cluster")
+		return err
+	}
+	entry := c.logger.WithFields(logrus.Fields{
+		"clusterUUID": cluster.ClusterUUID,
+		"projectID":   cluster.ClusterProjectUUID,
+	})
+	if _, err := sealingKey(); err != nil {
+		return err
+	}
+
+	ttl := config.GlobalConfig.GetCredentialConfig().DeleteTTL
+	// A repeated delete request reuses a credential that still has most of its lifetime, so retries from
+	// a client do not mint (and leave behind) a new Keystone credential each time.
+	staged, err := c.repository.Secrets().GetSecret(ctx, cluster.ClusterUUID, SecretPurposeDelete)
+	switch {
+	case err == nil && staged != nil && time.Until(staged.ExpiresAt) > ttl/2:
+		return nil
+	case err != nil && !errors.Is(err, gorm.ErrRecordNotFound):
+		return fmt.Errorf("load staged delete credential: %w", err)
+	}
+
+	// Credentials from earlier delete requests are replaced, not accumulated.
+	c.revokeTrackedCredentials(ctx, authToken, cluster.ClusterUUID, resAppCredentialDelete)
+
+	name, err := deleteCredentialName(cluster.ClusterUUID)
+	if err != nil {
+		return err
+	}
+	expiry := time.Now().Add(ttl)
+	cred, err := c.identityService.CreateExpiringApplicationCredential(ctx, strings.Clone(authToken),
+		name, "Short-lived credential VKE uses to delete the cluster", expiry)
+	if err != nil {
+		entry.WithError(err).Error("IssueDeleteCredential: create delete credential failed")
+		return err
+	}
+	if err := c.stageCredential(ctx, cluster.ClusterUUID, SecretPurposeDelete, cred.Credential.ID, cred.Credential.Secret, expiry); err != nil {
+		if delErr := c.identityService.DeleteApplicationCredential(ctx, strings.Clone(authToken), cred.Credential.ID); delErr != nil {
+			entry.WithError(delErr).Warn("IssueDeleteCredential: failed to remove delete credential that could not be staged")
+		}
+		return fmt.Errorf("stage delete credential: %w", err)
+	}
+	if err := c.repository.Resources().CreateResource(ctx, &model.Resource{
+		ClusterUUID:  cluster.ClusterUUID,
+		ResourceType: resAppCredentialDelete,
+		ResourceUUID: cred.Credential.ID,
+	}); err != nil {
+		entry.WithError(err).Warn("IssueDeleteCredential: failed to track delete credential")
+	}
+	return nil
+}
+
+func (c *clusterService) RevokeClusterCredentials(ctx context.Context, authToken, clusterID string) error {
+	cluster, err := c.loadClusterForCaller(ctx, authToken, clusterID)
+	if err != nil {
+		c.logger.WithError(err).WithField("clusterUUID", clusterID).Error("RevokeClusterCredentials: caller is not authorized for the cluster")
+		return err
+	}
+	// From here on the cluster's own cloud access is gone, even if the delete job takes hours.
+	c.revokeTrackedCredentials(ctx, authToken, cluster.ClusterUUID, resAppCredential, resAppCredentialProvision)
+
+	entry := c.logger.WithField("clusterUUID", cluster.ClusterUUID)
+	if err := c.repository.Secrets().DeleteSecrets(ctx, cluster.ClusterUUID, SecretPurposeProvision, SecretPurposeCluster); err != nil {
+		entry.WithError(err).Warn("RevokeClusterCredentials: failed to delete staged create credentials; they expire on their own")
+	}
+	if hasLegacyCredentialSecret(cluster) {
+		if err := c.repository.Cluster().ClearApplicationCredentialSecret(ctx, cluster.ClusterUUID); err != nil {
+			entry.WithError(err).Warn("RevokeClusterCredentials: failed to clear stored application credential secret")
+		}
+	}
+	return nil
+}
+
 // RunDestroyCluster executes delete_state steps until COMPLETED. Invoked by RabbitMQ CLUSTER_DELETE jobs;
 // each step is persisted so retries / redelivery resume from delete_state.
-// The caller's token is checked against the cluster project on every iteration, whatever the cluster status.
-func (c *clusterService) RunDestroyCluster(ctx context.Context, authToken string, clusterID string) error {
+//
+// The worker acts with the delete credential that was staged when the delete was requested
+// (IssueDeleteCredential): short-lived, minted from the caller's token, and checked against the cluster
+// project on every iteration. When it has expired the job fails permanently and the caller sends the
+// delete again, which resumes from delete_state with a fresh credential.
+//
+// legacyCallerToken is only set for jobs enqueued by older builds, which carried the caller's token in the
+// job payload; those keep their original behaviour.
+func (c *clusterService) RunDestroyCluster(ctx context.Context, legacyCallerToken string, clusterID string) error {
 	if strings.TrimSpace(clusterID) == "" {
 		return fmt.Errorf("%w: missing cluster id", ErrDestroyClusterPermanent)
 	}
 	ctx = ctxutil.WithClusterUUID(ctx, clusterID)
+	authToken := strings.TrimSpace(legacyCallerToken)
 
 	for {
 		cluster, err := c.repository.Cluster().GetClusterByUUID(ctx, clusterID)
@@ -2579,50 +2753,33 @@ func (c *clusterService) RunDestroyCluster(ctx context.Context, authToken string
 			return err
 		}
 
-		if strings.TrimSpace(authToken) == "" {
-			return fmt.Errorf("%w: missing caller token", ErrDestroyClusterPermanent)
-		}
 		if strings.TrimSpace(cluster.ClusterProjectUUID) == "" {
 			return fmt.Errorf("%w: cluster %s has no project", ErrDestroyClusterPermanent, clusterID)
 		}
-		if err := c.identityService.CheckAuthToken(ctx, strings.Clone(authToken), cluster.ClusterProjectUUID); err != nil {
-			if errors.Is(err, ErrAuthTokenRejected) {
-				return fmt.Errorf("%w: %w", ErrDestroyClusterPermanent, err)
-			}
-			logRetryableFailure(c.logger.WithField("clusterUUID", clusterID), err, "failed to check caller token for cluster project")
+
+		alreadyDeleted := cluster.ClusterStatus == DeletedClusterStatus || cluster.DeleteState == constants.DeleteStateCompleted
+		// The last step only updates the database, so it needs no OpenStack token.
+		finalizing := !alreadyDeleted && cluster.DeleteState == constants.DeleteStateCredentials
+
+		var token string
+		if authToken != "" {
+			token, err = c.legacyDestroyToken(ctx, cluster, authToken, alreadyDeleted || finalizing)
+		} else if !finalizing {
+			token, err = c.destroyToken(ctx, cluster)
+		}
+		if err != nil {
 			return err
 		}
 
-		if cluster.ClusterStatus == DeletedClusterStatus || cluster.DeleteState == constants.DeleteStateCompleted {
+		if alreadyDeleted {
 			// DB delete flow finished, but a prior bug/retry may have left Octavia LBs. Best-effort orphan cleanup
 			// so CLUSTER_DELETE jobs do not "succeed" while `<uuid>_vke_cluster` still exists.
 			c.logger.WithFields(logrus.Fields{"clusterUUID": clusterID}).Info("cluster already deleted in DB; attempting orphan OpenStack load balancer cleanup")
-			if err := c.deleteLoadBalancerWithRetries(ctx, strings.Clone(authToken), cluster); err != nil {
+			if err := c.deleteLoadBalancerWithRetries(ctx, strings.Clone(token), cluster); err != nil {
 				return fmt.Errorf("orphan load balancer cleanup: %w", err)
 			}
+			c.scrubDestroySecrets(ctx, cluster)
 			return nil
-		}
-
-		var token string
-		if cluster.DeleteState == constants.DeleteStateCredentials {
-			token = ""
-		} else if strings.TrimSpace(cluster.ApplicationCredentialID) != "" && strings.TrimSpace(cluster.ApplicationCredentialSecretEnc) != "" {
-			encKey := config.GlobalConfig.GetEncryptionConfig().Key
-			if encKey == "" {
-				return fmt.Errorf("%w: VKE_ENCRYPTION_KEY must be set", ErrDestroyClusterPermanent)
-			}
-			derived := sha256Sum(encKey)
-			appSecret, derr := utils.DecryptAESGCM(derived, cluster.ApplicationCredentialSecretEnc)
-			if derr != nil {
-				return fmt.Errorf("%w: decrypt application credential: %w", ErrDestroyClusterPermanent, derr)
-			}
-			token, err = c.identityService.AuthenticateWithApplicationCredential(ctx, cluster.ApplicationCredentialID, appSecret)
-			if err != nil {
-				logRetryableFailure(c.logger.WithField("clusterUUID", clusterID), err, "failed to authenticate with application credential for cluster deletion")
-				return err
-			}
-		} else {
-			token = strings.Clone(authToken)
 		}
 
 		if cluster.ClusterStatus != DeletingClusterStatus {
@@ -2715,9 +2872,15 @@ func (c *clusterService) RunDestroyCluster(ctx context.Context, authToken string
 			}).Info("load balancer cleanup finished; advancing cluster deletion")
 
 		case constants.DeleteStateSecurityGroups:
-			stepErr = c.deleteApplicationCredentials(ctx, token, authToken, cluster)
-			if stepErr != nil {
-				return stepErr
+			if authToken != "" {
+				stepErr = c.deleteApplicationCredentials(ctx, token, authToken, cluster)
+				if stepErr != nil {
+					return stepErr
+				}
+			} else {
+				// The cluster's credentials were revoked with the caller's token when the delete was
+				// requested; the delete credential itself is restricted and cannot remove credentials.
+				c.logRemainingApplicationCredentials(ctx, cluster)
 			}
 			cluster.DeleteState = constants.DeleteStateCredentials
 			if err := c.updateClusterDeleteState(ctx, cluster); err != nil {
@@ -2733,10 +2896,115 @@ func (c *clusterService) RunDestroyCluster(ctx context.Context, authToken string
 			if err := c.CreateAuditLog(ctx, cluster.ClusterUUID, cluster.ClusterProjectUUID, "Cluster Destroyed"); err != nil {
 				logRetryableFailure(c.logger.WithField("clusterUUID", cluster.ClusterUUID), err, "failed to create audit log")
 			}
+			c.scrubDestroySecrets(ctx, cluster)
 			return nil
 
 		default:
 			return fmt.Errorf("%w: unsupported delete_state: %s", ErrDestroyClusterPermanent, cluster.DeleteState)
+		}
+	}
+}
+
+// destroyToken authenticates with the staged delete credential and confirms the resulting token is
+// scoped to the cluster's project. A credential that is missing, expired or revoked is a permanent
+// failure: only a new delete request (with a caller token) can issue another one.
+func (c *clusterService) destroyToken(ctx context.Context, cluster *model.Cluster) (string, error) {
+	entry := c.logger.WithField("clusterUUID", cluster.ClusterUUID)
+
+	credentialID, secret, err := c.loadStagedCredential(ctx, cluster.ClusterUUID, SecretPurposeDelete)
+	if err != nil {
+		if errors.Is(err, ErrNoStagedCredential) {
+			return "", fmt.Errorf("%w: delete credential expired or missing, send the delete request again: %w", ErrDestroyClusterPermanent, err)
+		}
+		logRetryableFailure(entry, err, "failed to load delete credential")
+		return "", err
+	}
+
+	token, err := c.identityService.AuthenticateWithApplicationCredential(ctx, credentialID, secret)
+	if err != nil {
+		if errors.Is(err, ErrApplicationCredentialRejected) {
+			if delErr := c.repository.Secrets().DeleteSecrets(ctx, cluster.ClusterUUID, SecretPurposeDelete); delErr != nil {
+				entry.WithError(delErr).Warn("failed to drop rejected delete credential")
+			}
+			return "", fmt.Errorf("%w: delete credential expired or revoked, send the delete request again: %w", ErrDestroyClusterPermanent, err)
+		}
+		logRetryableFailure(entry, err, "failed to authenticate with delete credential")
+		return "", err
+	}
+
+	if err := c.identityService.CheckAuthToken(ctx, strings.Clone(token), cluster.ClusterProjectUUID); err != nil {
+		if errors.Is(err, ErrAuthTokenRejected) {
+			return "", fmt.Errorf("%w: %w", ErrDestroyClusterPermanent, err)
+		}
+		logRetryableFailure(entry, err, "failed to check delete credential token for cluster project")
+		return "", err
+	}
+	return token, nil
+}
+
+// legacyDestroyToken keeps the behaviour of delete jobs enqueued by older builds: the caller's token from
+// the job payload is checked on every iteration, and the work is done with the cluster's stored
+// application credential when it has one, otherwise with the caller's token itself.
+func (c *clusterService) legacyDestroyToken(ctx context.Context, cluster *model.Cluster, callerToken string, callerTokenOnly bool) (string, error) {
+	entry := c.logger.WithField("clusterUUID", cluster.ClusterUUID)
+
+	if err := c.identityService.CheckAuthToken(ctx, strings.Clone(callerToken), cluster.ClusterProjectUUID); err != nil {
+		if errors.Is(err, ErrAuthTokenRejected) {
+			return "", fmt.Errorf("%w: %w", ErrDestroyClusterPermanent, err)
+		}
+		logRetryableFailure(entry, err, "failed to check caller token for cluster project")
+		return "", err
+	}
+	if callerTokenOnly {
+		return strings.Clone(callerToken), nil
+	}
+	if strings.TrimSpace(cluster.ApplicationCredentialID) == "" || !hasLegacyCredentialSecret(cluster) {
+		return strings.Clone(callerToken), nil
+	}
+
+	if _, err := sealingKey(); err != nil {
+		return "", fmt.Errorf("%w: %w", ErrDestroyClusterPermanent, err)
+	}
+	appSecret, err := legacyCredentialSecret(cluster)
+	if err != nil {
+		return "", fmt.Errorf("%w: decrypt application credential: %w", ErrDestroyClusterPermanent, err)
+	}
+	token, err := c.identityService.AuthenticateWithApplicationCredential(ctx, cluster.ApplicationCredentialID, appSecret)
+	if err != nil {
+		logRetryableFailure(entry, err, "failed to authenticate with application credential for cluster deletion")
+		return "", err
+	}
+	return token, nil
+}
+
+// scrubDestroySecrets removes every credential copy VKE still holds for a deleted cluster.
+func (c *clusterService) scrubDestroySecrets(ctx context.Context, cluster *model.Cluster) {
+	entry := c.logger.WithField("clusterUUID", cluster.ClusterUUID)
+	if err := c.repository.Secrets().DeleteSecrets(ctx, cluster.ClusterUUID); err != nil {
+		entry.WithError(err).Warn("failed to delete staged credentials of deleted cluster; they expire on their own")
+	}
+	if hasLegacyCredentialSecret(cluster) {
+		if err := c.repository.Cluster().ClearApplicationCredentialSecret(ctx, cluster.ClusterUUID); err != nil {
+			entry.WithError(err).Warn("failed to clear stored application credential secret of deleted cluster")
+		}
+	}
+}
+
+// logRemainingApplicationCredentials reports credentials that could not be revoked when the delete was
+// requested (Keystone only lets the owning user delete one). VKE holds no copy of their secrets: the
+// in-cluster one died with the nodes, and the provision and delete ones expire in Keystone.
+func (c *clusterService) logRemainingApplicationCredentials(ctx context.Context, cluster *model.Cluster) {
+	for _, resourceType := range []string{resAppCredential, resAppCredentialProvision} {
+		rows, err := c.repository.Resources().GetResourceByClusterUUID(ctx, cluster.ClusterUUID, resourceType)
+		if err != nil {
+			continue
+		}
+		for _, row := range rows {
+			c.logger.WithFields(logrus.Fields{
+				"clusterUUID":             cluster.ClusterUUID,
+				"resourceType":            resourceType,
+				"applicationCredentialID": row.ResourceUUID,
+			}).Warn("application credential was not revoked at delete time and remains in Keystone; its secret is not held by VKE")
 		}
 	}
 }
@@ -3384,18 +3652,20 @@ func (c *clusterService) GetKubeConfig(ctx context.Context, authToken, clusterID
 		return resource.GetKubeConfigResponse{}, err
 	}
 
+	// err is nil in the two branches below. Returning it made a missing cluster, and a cluster without
+	// a project, an empty success that was served before any authorization.
 	if cluster == nil {
 		c.logger.WithFields(logrus.Fields{
 			"clusterUUID": clusterID,
 		}).Error("failed to get cluster")
-		return resource.GetKubeConfigResponse{}, err
+		return resource.GetKubeConfigResponse{}, fmt.Errorf("failed to get cluster")
 	}
 
 	if cluster.ClusterProjectUUID == "" {
 		c.logger.WithFields(logrus.Fields{
 			"clusterUUID": clusterID,
 		}).Error("failed to get cluster")
-		return resource.GetKubeConfigResponse{}, err
+		return resource.GetKubeConfigResponse{}, fmt.Errorf("failed to get cluster")
 	}
 
 	err = c.identityService.CheckAuthToken(ctx, token, cluster.ClusterProjectUUID)
@@ -3414,9 +3684,33 @@ func (c *clusterService) GetKubeConfig(ctx context.Context, authToken, clusterID
 		return resource.GetKubeConfigResponse{}, err
 	}
 
+	if kubeConfig.KubeConfig == "" {
+		c.logger.WithFields(logrus.Fields{
+			"clusterUUID": clusterID,
+		}).Info("kubeconfig requested but none is stored")
+		return resource.GetKubeConfigResponse{}, ErrKubeconfigNotStored
+	}
+
+	if isUserEncryptedKubeconfig(kubeConfig.KubeConfig) {
+		// Encrypted to the cluster's kubeconfig public key: handed over as stored, VKE cannot open it.
+		return resource.GetKubeConfigResponse{
+			ClusterUUID: kubeConfig.ClusterUUID,
+			KubeConfig:  kubeConfig.KubeConfig,
+			Encryption:  KubeconfigEncryptionAge,
+		}, nil
+	}
+
+	plainKubeConfig, err := openKubeconfig(cluster.ClusterUUID, kubeConfig.KubeConfig)
+	if err != nil {
+		c.logger.WithError(err).WithFields(logrus.Fields{
+			"clusterUUID": clusterID,
+		}).Error("failed to open stored kube config")
+		return resource.GetKubeConfigResponse{}, fmt.Errorf("failed to read kube config")
+	}
+
 	clusterResp := resource.GetKubeConfigResponse{
 		ClusterUUID: kubeConfig.ClusterUUID,
-		KubeConfig:  kubeConfig.KubeConfig,
+		KubeConfig:  plainKubeConfig,
 	}
 
 	return clusterResp, nil
@@ -3425,11 +3719,13 @@ func (c *clusterService) GetKubeConfig(ctx context.Context, authToken, clusterID
 func (c *clusterService) CreateKubeConfig(ctx context.Context, authToken string, req request.CreateKubeconfigRequest) (resource.CreateKubeconfigResponse, error) {
 	token := strings.Clone(authToken)
 
+	// Nothing is written to a cluster's error list until the caller is authorized for its project.
+	// The failures below need no valid token, so recording them let anyone fill the errors table, and
+	// put entries into the error list of a cluster they have no access to. They are still logged.
 	if req.ClusterID == "" {
 		c.logger.WithFields(logrus.Fields{
 			"clusterUUID": req.ClusterID,
 		}).Error("failed to get cluster")
-		c.logClusterErrorWithDetails(ctx, req.ClusterID, constants.ErrClusterGetFailed, "CreateKubeConfig", "failed to get cluster")
 		return resource.CreateKubeconfigResponse{}, fmt.Errorf("failed to get cluster")
 	}
 
@@ -3438,7 +3734,6 @@ func (c *clusterService) CreateKubeConfig(ctx context.Context, authToken string,
 		c.logger.WithError(err).WithFields(logrus.Fields{
 			"clusterUUID": req.ClusterID,
 		}).Error("failed to get cluster")
-		c.logClusterErrorWithDetails(ctx, req.ClusterID, constants.ErrClusterGetFailed, "CreateKubeConfig", err.Error())
 		return resource.CreateKubeconfigResponse{}, err
 	}
 
@@ -3446,7 +3741,6 @@ func (c *clusterService) CreateKubeConfig(ctx context.Context, authToken string,
 		c.logger.WithFields(logrus.Fields{
 			"clusterUUID": req.ClusterID,
 		}).Error("failed to get cluster")
-		c.logClusterErrorWithDetails(ctx, req.ClusterID, constants.ErrClusterGetFailed, "CreateKubeConfig", "failed to get cluster")
 		return resource.CreateKubeconfigResponse{}, fmt.Errorf("failed to get cluster")
 	}
 
@@ -3454,31 +3748,41 @@ func (c *clusterService) CreateKubeConfig(ctx context.Context, authToken string,
 		c.logger.WithFields(logrus.Fields{
 			"clusterUUID": req.ClusterID,
 		}).Error("failed to get cluster")
-		c.logClusterErrorWithDetails(ctx, req.ClusterID, constants.ErrClusterGetFailed, "CreateKubeConfig", "failed to get cluster")
 		return resource.CreateKubeconfigResponse{}, fmt.Errorf("failed to get cluster")
 	}
 
-	err = c.identityService.CheckAuthToken(ctx, token, cluster.ClusterProjectUUID)
+	// A kubeconfig is what people later download and run kubectl with, so membership of the project is
+	// not enough to store one: only the cluster's own credential may.
+	err = c.identityService.CheckClusterCredentialToken(ctx, token, cluster.ClusterProjectUUID, cluster.ApplicationCredentialID)
 	if err != nil {
 		c.logger.WithError(err).WithFields(logrus.Fields{
 			"clusterUUID": req.ClusterID,
 		}).Error("failed to check auth token")
-		c.logClusterErrorWithDetails(ctx, req.ClusterID, constants.ErrAuthTokenCheckFailed, "CreateKubeConfig", err.Error())
 		return resource.CreateKubeconfigResponse{}, err
 	}
 
-	kubeConfig := &model.Kubeconfigs{
-		ClusterUUID: cluster.ClusterUUID,
-		KubeConfig:  req.KubeConfig,
-		CreateDate:  time.Now(),
+	// Never stored as it arrived: see rebuildKubeconfig.
+	kubeconfig, err := rebuildKubeconfig(cluster, req.KubeConfig, time.Now())
+	if err != nil {
+		c.logger.WithError(err).WithFields(logrus.Fields{
+			"clusterUUID": req.ClusterID,
+		}).Error("failed to create kube config, pushed kube config not accepted")
+		c.logClusterErrorWithDetails(ctx, req.ClusterID, constants.ErrKubeconfigCreateFailed, "CreateKubeConfig", err.Error())
+		return resource.CreateKubeconfigResponse{}, err
 	}
 
-	if !IsValidBase64(req.KubeConfig) {
-		c.logger.WithFields(logrus.Fields{
+	storedKubeConfig, err := protectKubeconfig(cluster, kubeconfig)
+	if err != nil {
+		c.logger.WithError(err).WithFields(logrus.Fields{
 			"clusterUUID": req.ClusterID,
-		}).Error("failed to create kube config, invalid kube config")
-		c.logClusterErrorWithDetails(ctx, req.ClusterID, constants.ErrKubeconfigCreateFailed, "CreateKubeConfig", "failed to create kube config, invalid kube config")
-		return resource.CreateKubeconfigResponse{}, fmt.Errorf("failed to create kube config, invalid kube config")
+		}).Error("failed to protect kube config")
+		c.logClusterErrorWithDetails(ctx, req.ClusterID, constants.ErrKubeconfigCreateFailed, "CreateKubeConfig", "failed to store kube config")
+		return resource.CreateKubeconfigResponse{}, err
+	}
+	kubeConfig := &model.Kubeconfigs{
+		ClusterUUID: cluster.ClusterUUID,
+		KubeConfig:  storedKubeConfig,
+		CreateDate:  time.Now(),
 	}
 
 	err = c.repository.Kubeconfig().CreateKubeconfig(ctx, kubeConfig)
@@ -3498,12 +3802,12 @@ func (c *clusterService) CreateKubeConfig(ctx context.Context, authToken string,
 func (c *clusterService) UpdateKubeConfig(ctx context.Context, authToken string, clusterID string, req request.UpdateKubeconfigRequest) (resource.UpdateKubeconfigResponse, error) {
 	token := strings.Clone(authToken)
 
+	// As in CreateKubeConfig: nothing goes into the cluster's error list before the caller is authorized.
 	cluster, err := c.repository.Cluster().GetClusterByUUID(ctx, clusterID)
 	if err != nil {
 		c.logger.WithError(err).WithFields(logrus.Fields{
 			"clusterUUID": clusterID,
 		}).Error("failed to get cluster")
-		c.logClusterErrorSimple(ctx, clusterID, "failed to get cluster", "UpdateKubeConfig")
 		return resource.UpdateKubeconfigResponse{}, err
 	}
 
@@ -3511,7 +3815,6 @@ func (c *clusterService) UpdateKubeConfig(ctx context.Context, authToken string,
 		c.logger.WithFields(logrus.Fields{
 			"clusterUUID": clusterID,
 		}).Error("failed to get cluster")
-		c.logClusterErrorSimple(ctx, clusterID, "failed to get cluster", "UpdateKubeConfig")
 		return resource.UpdateKubeconfigResponse{}, fmt.Errorf("failed to get cluster")
 	}
 
@@ -3519,28 +3822,38 @@ func (c *clusterService) UpdateKubeConfig(ctx context.Context, authToken string,
 		c.logger.WithFields(logrus.Fields{
 			"clusterUUID": clusterID,
 		}).Error("failed to get cluster")
-		c.logClusterErrorSimple(ctx, clusterID, "failed to get cluster", "UpdateKubeConfig")
 		return resource.UpdateKubeconfigResponse{}, fmt.Errorf("failed to get cluster")
 	}
 
-	err = c.identityService.CheckAuthToken(ctx, token, cluster.ClusterProjectUUID)
+	// As in CreateKubeConfig: only the cluster's own credential may replace its kubeconfig.
+	err = c.identityService.CheckClusterCredentialToken(ctx, token, cluster.ClusterProjectUUID, cluster.ApplicationCredentialID)
 	if err != nil {
 		c.logger.WithError(err).WithFields(logrus.Fields{
 			"clusterUUID": clusterID,
 		}).Error("failed to check auth token")
-		c.logClusterErrorSimple(ctx, clusterID, "failed to check auth token", "UpdateKubeConfig")
 		return resource.UpdateKubeconfigResponse{}, err
 	}
 
-	if !IsValidBase64(req.KubeConfig) {
-		c.logger.WithFields(logrus.Fields{
+	// Never stored as it arrived: see rebuildKubeconfig.
+	kubeconfig, err := rebuildKubeconfig(cluster, req.KubeConfig, time.Now())
+	if err != nil {
+		c.logger.WithError(err).WithFields(logrus.Fields{
 			"clusterUUID": clusterID,
-		}).Error("failed to update kube config, invalid kube config")
-		c.logClusterErrorSimple(ctx, clusterID, "failed to update kube config, invalid kube config", "UpdateKubeConfig")
-		return resource.UpdateKubeconfigResponse{}, fmt.Errorf("failed to update kube config, invalid kube config")
+		}).Error("failed to update kube config, pushed kube config not accepted")
+		c.logClusterErrorWithDetails(ctx, clusterID, constants.ErrKubeconfigUpdateFailed, "UpdateKubeConfig", err.Error())
+		return resource.UpdateKubeconfigResponse{}, err
 	}
 
-	err = c.repository.Kubeconfig().UpdateKubeconfig(ctx, cluster.ClusterUUID, req.KubeConfig)
+	storedKubeConfig, err := protectKubeconfig(cluster, kubeconfig)
+	if err != nil {
+		c.logger.WithError(err).WithFields(logrus.Fields{
+			"clusterUUID": clusterID,
+		}).Error("failed to protect kube config")
+		c.logClusterErrorSimple(ctx, clusterID, "failed to update kube config", "UpdateKubeConfig")
+		return resource.UpdateKubeconfigResponse{}, err
+	}
+
+	err = c.repository.Kubeconfig().UpdateKubeconfig(ctx, cluster.ClusterUUID, storedKubeConfig)
 	if err != nil {
 		c.logger.WithError(err).WithFields(logrus.Fields{
 			"clusterUUID": clusterID,
@@ -3585,6 +3898,21 @@ func (c *clusterService) UpdateCluster(ctx context.Context, authToken, clusterID
 			"clusterUUID": clusterID,
 		}).Error("failed to check auth token")
 		return resource.UpdateClusterResponse{}, err
+	}
+
+	if err := checkClientClusterStatusChange(cluster.ClusterStatus, req.ClusterStatus); err != nil {
+		c.logger.WithError(err).WithFields(logrus.Fields{
+			"clusterUUID": clusterID,
+		}).Error("failed to update cluster")
+		return resource.UpdateClusterResponse{}, err
+	}
+
+	// The stored version is passed to every node added later; see node_values.go.
+	if !safeKubernetesVersion(req.ClusterVersion) {
+		c.logger.WithFields(logrus.Fields{
+			"clusterUUID": clusterID,
+		}).Error("failed to update cluster, kubernetes version rejected")
+		return resource.UpdateClusterResponse{}, ErrInvalidKubernetesVersion
 	}
 
 	oldAPIAccess := request.NormalizeClusterAPIAccessEnum(cluster.ClusterAPIAccess)
