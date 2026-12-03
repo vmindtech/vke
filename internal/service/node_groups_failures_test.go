@@ -17,7 +17,7 @@ import (
 )
 
 func TestAddNode_DependencyFailures(t *testing.T) {
-	names := []string{"group lookup", "count", "subnets", "network", "port", "labels", "taints", "template", "shared security group", "worker security group", "compute", "audit", "update"}
+	names := []string{"group lookup", "count", "subnets", "network", "port", "labels", "taints", "bootstrap token", "template", "shared security group", "worker security group", "compute", "audit", "update"}
 	for failed, name := range names {
 		t.Run(name, func(t *testing.T) {
 			svc, m := newNodeGroupsServiceForTest(t)
@@ -51,7 +51,11 @@ func TestAddNode_DependencyFailures(t *testing.T) {
 				func(e error) *gomock.Call {
 					return m.network.EXPECT().CreateNetworkPort(gomock.Any(), "tok", gomock.Any()).Return(resource.CreateNetworkPortResponse{Port: resource.Port{ID: "port"}}, e)
 				},
-				nil, nil, nil,
+				nil, nil,
+				func(e error) *gomock.Call {
+					return m.secrets.EXPECT().PutBootstrapToken(gomock.Any(), gomock.Any()).Return(e)
+				},
+				nil,
 				func(e error) *gomock.Call {
 					return m.network.EXPECT().GetSecurityGroupByID(gomock.Any(), "tok", "shared-sg").Return(resource.GetSecurityGroupResponse{}, e)
 				},
@@ -90,7 +94,7 @@ func TestAddNode_DependencyFailures(t *testing.T) {
 }
 
 func TestCreateNodeGroup_DependencyFailures(t *testing.T) {
-	names := []string{"cluster lookup", "auth", "server group", "save server group", "security group", "save security group", "template", "shared security group", "subnets", "network", "port", "compute", "save group", "audit"}
+	names := []string{"cluster lookup", "auth", "server group", "save server group", "security group", "save security group", "shared security group", "subnets", "network", "port", "bootstrap token", "template", "compute", "save group", "audit"}
 	for failed, name := range names {
 		t.Run(name, func(t *testing.T) {
 			svc, m := newNodeGroupsServiceForTest(t)
@@ -123,7 +127,6 @@ func TestCreateNodeGroup_DependencyFailures(t *testing.T) {
 				func(e error) *gomock.Call {
 					return m.resources.EXPECT().CreateResource(gomock.Any(), &model.Resource{ClusterUUID: "cid-1", ResourceType: "security_group", ResourceUUID: "sg"}).Return(e)
 				},
-				nil,
 				func(e error) *gomock.Call {
 					return m.network.EXPECT().GetSecurityGroupByID(gomock.Any(), "tok", "shared-sg").Return(resource.GetSecurityGroupResponse{}, e)
 				},
@@ -134,6 +137,10 @@ func TestCreateNodeGroup_DependencyFailures(t *testing.T) {
 				func(e error) *gomock.Call {
 					return m.network.EXPECT().CreateNetworkPort(gomock.Any(), "tok", gomock.Any()).Return(resource.CreateNetworkPortResponse{}, e)
 				},
+				func(e error) *gomock.Call {
+					return m.secrets.EXPECT().PutBootstrapToken(gomock.Any(), gomock.Any()).Return(e)
+				},
+				nil,
 				func(e error) *gomock.Call {
 					return m.compute.EXPECT().CreateCompute(gomock.Any(), "tok", gomock.Any()).Return(resource.CreateComputeResponse{}, e)
 				},
@@ -209,7 +216,7 @@ func TestDeleteNodeGroup_EarlyFailures(t *testing.T) {
 }
 
 func TestDeleteNode_EarlyFailures(t *testing.T) {
-	for failed, name := range []string{"auth", "group", "count", "ports"} {
+	for failed, name := range []string{"auth", "group", "membership lookup", "ports"} {
 		t.Run(name, func(t *testing.T) {
 			svc, m := newNodeGroupsServiceForTest(t)
 			boom := errors.New(name + " failed")
@@ -222,7 +229,7 @@ func TestDeleteNode_EarlyFailures(t *testing.T) {
 					return m.nodeGroups.EXPECT().GetNodeGroupByUUID(gomock.Any(), "ng-1").Return(nodeGroupsTestGroup(), e)
 				},
 				func(e error) *gomock.Call {
-					return m.compute.EXPECT().GetCountOfServerFromServerGroup(gomock.Any(), "tok", "ng-1", "p1").Return(2, e)
+					return m.compute.EXPECT().GetServerGroup(gomock.Any(), "tok", "ng-1").Return(serverGroupMembers("server", "other"), e)
 				},
 				func(e error) *gomock.Call {
 					return m.network.EXPECT().GetComputeNetworkPorts(gomock.Any(), "tok", "server").Return(resource.NetworkPortsResponse{}, e)

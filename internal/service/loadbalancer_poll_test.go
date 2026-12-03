@@ -21,7 +21,7 @@ func TestLoadBalancerPollingBackoffAndDeadline(t *testing.T) {
 		for _, outcome := range []string{"eventual success", "deadline"} {
 			t.Run(operation+"/"+outcome, func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
-					testutil.SetConfig(t, map[string]any{"LOAD_BALANCER_ENDPOINT": "http://octavia.test"})
+					useTestCatalog(t, map[string]string{"load-balancer": "http://octavia.test"})
 					svc := NewLoadbalancerService(testutil.NopLogger()).(*loadbalancerService)
 					var timestamps []time.Time
 					svc.client.Transport = serviceRoundTripFunc(func(r *http.Request) (*http.Response, error) {

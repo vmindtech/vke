@@ -29,16 +29,22 @@ type deliveryMocks struct {
 	jobs     *repomocks.MockIJobsRepository
 	clusters *repomocks.MockIClusterRepository
 	errors   *repomocks.MockIErrorRepository
+	secrets  *repomocks.MockISecretsRepository
 	service  *servicemocks.MockIClusterService
 }
 
 func newDeliveryMocks(t *testing.T) *deliveryMocks {
 	t.Helper()
 	c := gomock.NewController(t)
-	m := &deliveryMocks{repomocks.NewMockIRepository(c), repomocks.NewMockIJobsRepository(c), repomocks.NewMockIClusterRepository(c), repomocks.NewMockIErrorRepository(c), servicemocks.NewMockIClusterService(c)}
+	m := &deliveryMocks{
+		repo: repomocks.NewMockIRepository(c), jobs: repomocks.NewMockIJobsRepository(c),
+		clusters: repomocks.NewMockIClusterRepository(c), errors: repomocks.NewMockIErrorRepository(c),
+		secrets: repomocks.NewMockISecretsRepository(c), service: servicemocks.NewMockIClusterService(c),
+	}
 	m.repo.EXPECT().Jobs().Return(m.jobs).AnyTimes()
 	m.repo.EXPECT().Cluster().Return(m.clusters).AnyTimes()
 	m.repo.EXPECT().Error().Return(m.errors).AnyTimes()
+	m.repo.EXPECT().Secrets().Return(m.secrets).AnyTimes()
 	return m
 }
 
@@ -150,14 +156,20 @@ func TestHandleDelivery_ExecutionOutcomes(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := newDeliveryMocks(t)
-			job := &model.Job{JobUUID: "job-1", JobType: tc.kind, Attempts: tc.attempts, MaxAttempts: tc.maxAttempts, Payload: []byte(`{"cluster_uuid":"cid","cluster_id":"cid","auth_token":"legacy-token"}`)}
+			job := &model.Job{JobUUID: "job-1", JobType: tc.kind, Attempts: tc.attempts, MaxAttempts: tc.maxAttempts, Payload: []byte(`{"cluster_uuid":"cid"}`)}
+			if tc.kind == "CLUSTER_DELETE" {
+				job.Payload = []byte(`{"cluster_id":"cid"}`)
+			}
 			m.jobs.EXPECT().GetJobByUUID(gomock.Any(), "job-1").Return(job, nil)
 			m.jobs.EXPECT().TryMarkJobStarted(gomock.Any(), "job-1", workerID(), jobLockStaleAfter).Return(true, nil)
 			if tc.kind == "CLUSTER_CREATE" {
 				m.service.EXPECT().RunCreateCluster(gomock.Any(), "cid").Return(tc.runErr)
+				if tc.runErr != nil && !tc.retry {
+					m.secrets.EXPECT().DeleteSecrets(gomock.Any(), "cid", service.SecretPurposeProvision, service.SecretPurposeCluster).Return(nil)
+				}
 			}
 			if tc.kind == "CLUSTER_DELETE" {
-				m.service.EXPECT().RunDestroyCluster(gomock.Any(), "legacy-token", "cid").Return(tc.runErr)
+				m.service.EXPECT().RunDestroyCluster(gomock.Any(), "", "cid").Return(tc.runErr)
 			}
 			start := time.Now()
 			if tc.failedAttempts > 0 {
@@ -173,6 +185,7 @@ func TestHandleDelivery_ExecutionOutcomes(t *testing.T) {
 				m.jobs.EXPECT().MarkJobSucceeded(gomock.Any(), "job-1").Return(nil)
 			}
 			if tc.persist {
+				m.secrets.EXPECT().DeleteSecrets(gomock.Any(), "cid", service.SecretPurposeDelete).Return(nil)
 				m.errors.EXPECT().CreateError(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, e *model.Error) error {
 					assert.Equal(t, "cid", e.ClusterUUID)
 					assert.Equal(t, constants.GetErrorMessage(constants.ErrClusterDeleteFailed, "cluster_deletion", "cid"), e.ErrorMessage)
@@ -255,22 +268,19 @@ func TestWorkerIDAndFailurePersistence(t *testing.T) {
 	persistDeleteJobFailure(context.Background(), testutil.NopLogger().WithField("test", true), m.repo, "cid")
 }
 
-func TestHandleDelivery_DeleteWithoutRecoverableToken(t *testing.T) {
+func TestHandleDelivery_UnreadableLegacyTokenStillAttemptsStagedCredential(t *testing.T) {
 	testutil.SetConfig(t, map[string]any{"VKE_ENCRYPTION_KEY": ""})
 	m := newDeliveryMocks(t)
 	payload, err := json.Marshal(request.DeleteClusterJobPayload{ClusterID: "cid", AuthTokenEnc: "invalid"})
 	require.NoError(t, err)
 	m.jobs.EXPECT().GetJobByUUID(gomock.Any(), "job-1").Return(&model.Job{JobUUID: "job-1", JobType: "CLUSTER_DELETE", Payload: payload}, nil)
 	m.jobs.EXPECT().TryMarkJobStarted(gomock.Any(), "job-1", workerID(), jobLockStaleAfter).Return(true, nil)
-	// Missing caller credentials must be rejected by the service, not treated as
-	// permission to delete using the cluster's application credential.
-	m.service.EXPECT().RunDestroyCluster(gomock.Any(), "", "cid").Return(service.ErrDestroyClusterPermanent)
 	gomock.InOrder(
-		m.jobs.EXPECT().MarkJobFailed(gomock.Any(), "job-1", service.ErrDestroyClusterPermanent.Error(), gomock.Any(), 1).Return(nil),
+		m.service.EXPECT().RunDestroyCluster(gomock.Any(), "", "cid").Return(nil),
+		m.jobs.EXPECT().MarkJobSucceeded(gomock.Any(), "job-1").Return(nil),
 		m.jobs.EXPECT().ScrubJobAuthToken(gomock.Any(), "job-1").Return(nil),
 	)
-	m.errors.EXPECT().CreateError(gomock.Any(), gomock.Any()).Return(nil)
 	retry, _, err := handleDelivery(context.Background(), testutil.NopLogger(), m.repo, m.service, jobDelivery())
-	require.ErrorIs(t, err, service.ErrDestroyClusterPermanent)
+	require.NoError(t, err)
 	assert.False(t, retry)
 }

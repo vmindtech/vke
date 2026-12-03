@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
@@ -46,20 +47,38 @@ func TestClusterJobs_PublishToLocalBroker(t *testing.T) {
 		t.Run(action, func(t *testing.T) {
 			name := "vke-handler-test-" + uuid.NewString()
 			t.Cleanup(func() { _, err := ch.QueueDelete(name, false, false, false); assert.NoError(t, err) })
-			testutil.SetConfig(t, map[string]any{"RABBITMQ_URL": u, "RABBITMQ_QUEUE": name, "VKE_ENCRYPTION_KEY": "integration-test-key"})
+			testutil.SetConfig(t, map[string]any{"RABBITMQ_URL": u, "RABBITMQ_QUEUE": name})
 			h, m := newHandlerMocks(t)
 			app := fiber.New()
-			if action == "create" {
-				m.jobs.EXPECT().GetJobByIdempotencyKey(gomock.Any(), "client-key").Return(nil, errors.New("not found"))
-				m.cluster.EXPECT().InitCreateCluster(gomock.Any(), "tok", gomock.Any(), gomock.Any()).Return(nil)
-				app.Post("/cluster/:cluster_id", h.CreateCluster)
-			} else {
-				m.cluster.EXPECT().GetCluster(gomock.Any(), "tok", "cid").Return(resource.GetClusterResponse{ClusterID: "cid", ProjectID: "project"}, nil)
-				app.Post("/cluster/:cluster_id", h.DestroyCluster)
-			}
 			var saved model.Job
-			m.jobs.EXPECT().CreateJob(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, j *model.Job) error { saved = *j; return nil })
-			req := httptest.NewRequest("POST", "/cluster/cid", strings.NewReader(`{"clusterName":"demo","projectId":"project"}`))
+			save := m.jobs.EXPECT().CreateJob(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, job *model.Job) error {
+				saved = *job
+				return nil
+			})
+			var req *http.Request
+			if action == "create" {
+				gomock.InOrder(
+					m.cluster.EXPECT().AuthorizeProject(gomock.Any(), "tok", "project").Return(nil),
+					m.jobs.EXPECT().GetJobByIdempotencyKey(gomock.Any(), "client-key").Return(nil, errors.New("not found")),
+					m.cluster.EXPECT().InitCreateCluster(gomock.Any(), "tok", gomock.Any(), gomock.Any()).Return(nil),
+					save,
+					m.clusters.EXPECT().GetClusterByUUID(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, id string) (*model.Cluster, error) {
+						assert.Equal(t, saved.ClusterUUID, id)
+						return &model.Cluster{ClusterUUID: id, KubeconfigPublicKey: "stored-recipient"}, nil
+					}),
+				)
+				app.Post("/api/v1/cluster", h.CreateCluster)
+				req = httptest.NewRequest(http.MethodPost, "/api/v1/cluster", strings.NewReader(`{"clusterName":"demo","projectId":"project"}`))
+			} else {
+				gomock.InOrder(
+					m.cluster.EXPECT().GetCluster(gomock.Any(), "tok", "cid").Return(resource.GetClusterResponse{ClusterID: "cid", ProjectID: "project"}, nil),
+					m.cluster.EXPECT().IssueDeleteCredential(gomock.Any(), "tok", "cid").Return(nil),
+					save,
+					m.cluster.EXPECT().RevokeClusterCredentials(gomock.Any(), "tok", "cid").Return(nil),
+				)
+				app.Delete("/api/v1/cluster/:cluster_id", h.DestroyCluster)
+				req = httptest.NewRequest(http.MethodDelete, "/api/v1/cluster/cid", nil)
+			}
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("Authorization", "Bearer tok")
 			req.Header.Set("Idempotency-Key", "client-key")
@@ -77,6 +96,7 @@ func TestClusterJobs_PublishToLocalBroker(t *testing.T) {
 				assert.Equal(t, saved.JobUUID, body.Data["job_uuid"])
 				assert.Equal(t, saved.ClusterUUID, body.Data["cluster_uuid"])
 				assert.Equal(t, "CREATING", body.Data["cluster_status"])
+				assert.Equal(t, "stored-recipient", body.Data["kubeconfig_public_key"])
 			} else {
 				assert.Equal(t, "delete_cluster:cid:client-key", saved.IdempotencyKey)
 				assert.Equal(t, "project", saved.ProjectUUID)

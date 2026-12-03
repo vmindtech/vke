@@ -34,84 +34,84 @@ func TestServiceHTTPFailures(t *testing.T) {
 	}
 	cases := []failureCase{
 		{"network/ListSubnetByName", func(client *http.Client) func() error {
-			svc := NewNetworkService(testutil.NopLogger()).(*networkService)
+			svc := &networkService{logger: testutil.NopLogger(), client: *client}
 			return func() error { _, err := svc.ListSubnetByName(ctx, "id", "tok"); return err }
 		}, true, 200},
 		{"network/GetNetworkID", func(client *http.Client) func() error {
-			svc := NewNetworkService(testutil.NopLogger()).(*networkService)
+			svc := &networkService{logger: testutil.NopLogger(), client: *client}
 			return func() error { _, err := svc.GetNetworkID(ctx, "tok", "id"); return err }
 		}, true, 200},
 		{"network/CreateSecurityGroup", func(client *http.Client) func() error {
-			svc := NewNetworkService(testutil.NopLogger()).(*networkService)
+			svc := &networkService{logger: testutil.NopLogger(), client: *client}
 			return func() error {
 				_, err := svc.CreateSecurityGroup(ctx, "tok", request.CreateSecurityGroupRequest{})
 				return err
 			}
 		}, true, 201},
 		{"network/GetNetworkPort", func(client *http.Client) func() error {
-			svc := NewNetworkService(testutil.NopLogger()).(*networkService)
+			svc := &networkService{logger: testutil.NopLogger(), client: *client}
 			return func() error { _, err := svc.GetNetworkPort(ctx, "tok", "id"); return err }
 		}, true, 200},
 		{"network/CreateNetworkPort", func(client *http.Client) func() error {
-			svc := NewNetworkService(testutil.NopLogger()).(*networkService)
+			svc := &networkService{logger: testutil.NopLogger(), client: *client}
 			return func() error {
 				_, err := svc.CreateNetworkPort(ctx, "tok", request.CreateNetworkPortRequest{})
 				return err
 			}
 		}, true, 201},
 		{"network/CreateSecurityGroupRuleForIP", func(client *http.Client) func() error {
-			svc := NewNetworkService(testutil.NopLogger()).(*networkService)
+			svc := &networkService{logger: testutil.NopLogger(), client: *client}
 			return func() error {
 				return svc.CreateSecurityGroupRuleForIP(ctx, "tok", request.CreateSecurityGroupRuleForIpRequest{})
 			}
 		}, false, 200},
 		{"network/CreateSecurityGroupRuleForSG", func(client *http.Client) func() error {
-			svc := NewNetworkService(testutil.NopLogger()).(*networkService)
+			svc := &networkService{logger: testutil.NopLogger(), client: *client}
 			return func() error {
 				return svc.CreateSecurityGroupRuleForSG(ctx, "tok", request.CreateSecurityGroupRuleForSgRequest{})
 			}
 		}, false, 200},
 		{"network/CreateFloatingIP", func(client *http.Client) func() error {
-			svc := NewNetworkService(testutil.NopLogger()).(*networkService)
+			svc := &networkService{logger: testutil.NopLogger(), client: *client}
 			return func() error {
 				_, err := svc.CreateFloatingIP(ctx, "tok", request.CreateFloatingIPRequest{})
 				return err
 			}
 		}, true, 201},
 		{"network/GetFloatingIP", func(client *http.Client) func() error {
-			svc := NewNetworkService(testutil.NopLogger()).(*networkService)
+			svc := &networkService{logger: testutil.NopLogger(), client: *client}
 			return func() error { _, err := svc.GetFloatingIP(ctx, "tok", "id"); return err }
 		}, true, 200},
 		{"network/DeleteSecurityGroup", func(client *http.Client) func() error {
-			svc := NewNetworkService(testutil.NopLogger()).(*networkService)
+			svc := &networkService{logger: testutil.NopLogger(), client: *client}
 			return func() error { return svc.DeleteSecurityGroup(ctx, "tok", "id") }
 		}, false, 200},
 		{"network/DeleteFloatingIP", func(client *http.Client) func() error {
-			svc := NewNetworkService(testutil.NopLogger()).(*networkService)
+			svc := &networkService{logger: testutil.NopLogger(), client: *client}
 			return func() error { return svc.DeleteFloatingIP(ctx, "tok", "id") }
 		}, false, 200},
 		{"network/GetSecurityGroupByID", func(client *http.Client) func() error {
-			svc := NewNetworkService(testutil.NopLogger()).(*networkService)
+			svc := &networkService{logger: testutil.NopLogger(), client: *client}
 			return func() error { _, err := svc.GetSecurityGroupByID(ctx, "tok", "id"); return err }
 		}, true, 200},
 		{"network/ListSecurityGroupsByName", func(client *http.Client) func() error {
-			svc := NewNetworkService(testutil.NopLogger()).(*networkService)
+			svc := &networkService{logger: testutil.NopLogger(), client: *client}
 			return func() error { _, err := svc.ListSecurityGroupsByName(ctx, "tok", "id"); return err }
 		}, true, 200},
 		{"network/GetSubnetByID", func(client *http.Client) func() error {
-			svc := NewNetworkService(testutil.NopLogger()).(*networkService)
+			svc := &networkService{logger: testutil.NopLogger(), client: *client}
 			return func() error { _, err := svc.GetSubnetByID(ctx, "tok", "id"); return err }
 		}, true, 200},
 		{"network/GetComputeNetworkPorts", func(client *http.Client) func() error {
-			svc := NewNetworkService(testutil.NopLogger()).(*networkService)
+			svc := &networkService{logger: testutil.NopLogger(), client: *client}
 			return func() error { _, err := svc.GetComputeNetworkPorts(ctx, "tok", "id"); return err }
 		}, true, 200},
 		{"network/DeleteNetworkPort", func(client *http.Client) func() error {
-			svc := NewNetworkService(testutil.NopLogger()).(*networkService)
+			svc := &networkService{logger: testutil.NopLogger(), client: *client}
 			return func() error { return svc.DeleteNetworkPort(ctx, "tok", "id") }
 		}, false, 200},
 		{"network/GetSecurityGroupPorts", func(client *http.Client) func() error {
-			svc := NewNetworkService(testutil.NopLogger()).(*networkService)
+			svc := &networkService{logger: testutil.NopLogger(), client: *client}
 			return func() error { _, err := svc.GetSecurityGroupPorts(ctx, "tok", "id"); return err }
 		}, true, 200},
 		{"compute/CreateCompute", func(client *http.Client) func() error {
@@ -350,7 +350,11 @@ func TestServiceHTTPFailures(t *testing.T) {
 						endpoint = "http://bad\nendpoint"
 						zone = "bad\nzone"
 					}
-					testutil.SetConfig(t, map[string]any{"NETWORK_ENDPOINT": endpoint, "COMPUTE_ENDPOINT": endpoint, "LOAD_BALANCER_ENDPOINT": endpoint, "IDENTITY_ENDPOINT": endpoint, "BLOCK_STORAGE_ENDPOINT": endpoint, "CLOUDFLARE_ZONE_ID": zone})
+					if strings.HasPrefix(tc.name, "identity/") || strings.HasPrefix(tc.name, "cloudflare/") {
+						testutil.SetConfig(t, map[string]any{"IDENTITY_ENDPOINT": endpoint, "OPENSTACK_USER_OR_MEMBER_ROLE": "member", "CLOUDFLARE_ZONE_ID": zone})
+					} else {
+						useTestCatalog(t, allServicesAt(endpoint))
+					}
 					boom := errors.New("simulated connection failure")
 					body := &failingResponseBody{err: boom}
 					calls := 0
@@ -370,7 +374,6 @@ func TestServiceHTTPFailures(t *testing.T) {
 						}
 						return &http.Response{StatusCode: status, Status: fmt.Sprint(status), Header: make(http.Header), Body: reader}, nil
 					})}
-					testutil.SwapVar(t, &http.DefaultTransport, client.Transport)
 					err := tc.build(client)()
 					require.Error(t, err)
 					if mode == "malformed endpoint" {

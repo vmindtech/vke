@@ -25,13 +25,13 @@ type sqlStep struct {
 	rows     [][]driver.Value
 	affected int64
 	err      error
-	check    func([]driver.NamedValue)
+	check    func(*testing.T, []driver.NamedValue)
 }
 type sqlScript struct {
-	t                   *testing.T
-	steps               []sqlStep
-	beginErr, commitErr error
-	began, committed    bool
+	t                            *testing.T
+	steps                        []sqlStep
+	beginErr, commitErr          error
+	began, committed, rolledBack bool
 }
 type scriptConnector struct{ script *sqlScript }
 type scriptDriver struct{}
@@ -57,7 +57,7 @@ func (c *scriptConn) Prepare(string) (driver.Stmt, error) {
 func (c *scriptConn) Close() error              { return nil }
 func (c *scriptConn) Begin() (driver.Tx, error) { c.script.began = true; return c, c.script.beginErr }
 func (c *scriptConn) Commit() error             { c.script.committed = true; return c.script.commitErr }
-func (c *scriptConn) Rollback() error           { return nil }
+func (c *scriptConn) Rollback() error           { c.script.rolledBack = true; return nil }
 func (c *scriptConn) next(query string, args []driver.NamedValue) sqlStep {
 	c.script.t.Helper()
 	if len(c.script.steps) == 0 {
@@ -79,7 +79,7 @@ func (c *scriptConn) next(query string, args []driver.NamedValue) sqlStep {
 		assert.Equal(c.script.t, s.args, values)
 	}
 	if s.check != nil {
-		s.check(args)
+		s.check(c.script.t, args)
 	}
 	return s
 }

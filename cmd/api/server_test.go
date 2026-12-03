@@ -28,14 +28,18 @@ func TestApplicationRoutesAndMiddleware(t *testing.T) {
 		path     string
 		status   int
 		contains string
-	}{{"/liveness", 200, `"UP"`}, {"/readiness", 200, `"READY"`}, {"/api/v1", 200, "vke-test"}, {"/api/v1/cluster-info", 200, "vke-test-cluster"}, {"/api/v1/cluster/cid", 401, `"error"`}, {"/missing", 404, "Not found"}} {
+	}{{"/liveness", 200, `"UP"`}, {"/readiness", 200, `"READY"`}, {"/api/v1", 200, "vke"}, {"/api/v1/cluster-info", 200, "vke"}, {"/api/v1/cluster/cid", 401, `"error"`}, {"/missing", 404, "Not found"}} {
 		resp, err := app.Test(httptest.NewRequest("GET", tc.path, nil))
 		require.NoError(t, err)
 		body, err := io.ReadAll(resp.Body)
 		require.NoError(t, err)
 		require.NoError(t, resp.Body.Close())
 		assert.Equal(t, tc.status, resp.StatusCode)
-		assert.Contains(t, string(body), tc.contains)
+		if tc.path == "/api/v1" || tc.path == "/api/v1/cluster-info" {
+			assert.Equal(t, tc.contains, string(body))
+		} else {
+			assert.Contains(t, string(body), tc.contains)
+		}
 	}
 	isolated := fiber.New()
 	a.addCommonMiddleware(isolated)

@@ -7,12 +7,9 @@ import (
 	"github.com/gofiber/fiber/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	"github.com/vmindtech/vke/internal/handler"
 )
 
 type recordingHandler struct {
-	handler.IAppHandler
 	called string
 	params map[string]string
 }
@@ -53,6 +50,8 @@ func (h *recordingHandler) UpdateKubeconfig(c *fiber.Ctx) error {
 func (h *recordingHandler) UpdateNodeGroups(c *fiber.Ctx) error {
 	return h.record(c, "UpdateNodeGroups")
 }
+func (h *recordingHandler) NodeBootstrap(c *fiber.Ctx) error { return h.record(c, "NodeBootstrap") }
+
 func TestRouteDispatch(t *testing.T) {
 	h := &recordingHandler{}
 	app := fiber.New()
@@ -80,6 +79,7 @@ func TestRouteDispatch(t *testing.T) {
 		{"DELETE", "/api/v1/cluster/value-cluster_id/nodegroups/value-nodegroup_id", "DeleteNodeGroup", map[string]string{"cluster_id": "value-cluster_id", "nodegroup_id": "value-nodegroup_id"}},
 		{"GET", "/api/v1/cluster/value-cluster_id/flavors", "GetClusterFlavor", map[string]string{"cluster_id": "value-cluster_id"}},
 		{"GET", "/api/v1/cluster/value-cluster_id/errors", "GetClusterErrors", map[string]string{"cluster_id": "value-cluster_id"}},
+		{"POST", "/api/v1/node/bootstrap", "NodeBootstrap", map[string]string{}},
 		{"GET", "/api/v1/cluster-info", "ClusterInfo", map[string]string{}},
 	} {
 		t.Run(tc.method+tc.path, func(t *testing.T) {

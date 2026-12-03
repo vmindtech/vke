@@ -28,8 +28,8 @@ func TestAppServiceComposition(t *testing.T) {
 func TestUserDataTemplateExecutionFailure(t *testing.T) {
 	t.Chdir(t.TempDir())
 	require.NoError(t, os.Mkdir("scripts", 0700))
-	require.NoError(t, os.WriteFile("scripts/rke2-init-sh.tpl", []byte(`{{index .rke2Token 100}}`), 0600))
-	got, err := GenerateUserDataFromTemplate("true", "server", "short", "address", "version", "cluster", "uuid", "project", "api", "token", "agent", "labels", "taints", "auth", "autoscaler", "provider", "id", "secret", "agent", "network")
+	require.NoError(t, os.WriteFile("scripts/rke2-init-sh.tpl", []byte(`{{index .bootstrapToken 100}}`), 0600))
+	got, err := GenerateUserDataFromTemplate("https://vke.example.test", "v1.0.0", "short")
 	require.ErrorContains(t, err, "index")
 	assert.Empty(t, got)
 }

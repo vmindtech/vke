@@ -13,7 +13,6 @@ import (
 	"go.uber.org/mock/gomock"
 
 	"github.com/vmindtech/vke/internal/model"
-	"github.com/vmindtech/vke/internal/testutil"
 	"github.com/vmindtech/vke/pkg/constants"
 )
 
@@ -59,7 +58,7 @@ func TestComputeAuthenticatedHTTPFailures(t *testing.T) {
 				if mode == "endpoint" {
 					endpoint = "http://invalid\nhost"
 				}
-				testutil.SetConfig(t, map[string]any{"COMPUTE_ENDPOINT": endpoint})
+				useTestCatalog(t, map[string]string{"compute": endpoint})
 				if operation == "instances" {
 					m.nodeGroups.EXPECT().GetClusterProjectUUIDByNodeGroupUUID(gomock.Any(), "ng-1").Return("cid-1", nil)
 				}

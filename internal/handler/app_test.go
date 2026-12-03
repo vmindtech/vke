@@ -25,7 +25,6 @@ import (
 	"github.com/vmindtech/vke/internal/service/mocks"
 	"github.com/vmindtech/vke/internal/testutil"
 	"github.com/vmindtech/vke/pkg/healthcheck"
-	"github.com/vmindtech/vke/pkg/utils"
 )
 
 type handlerMocks struct {
@@ -116,13 +115,13 @@ func TestHandlerRequests(t *testing.T) {
 		{"update kubeconfig", func(h IAppHandler) fiber.Handler { return h.UpdateKubeconfig }, "/cluster/:cluster_id", "/cluster/cid", `{"kubeconfig":"encoded"}`, func(m *handlerMocks, e error) any {
 			m.cluster.EXPECT().UpdateKubeConfig(gomock.Any(), "tok", "cid", request.UpdateKubeconfigRequest{KubeConfig: "encoded"}).Return(resource.UpdateKubeconfigResponse{ClusterUUID: "cid"}, e)
 			return resource.UpdateKubeconfigResponse{ClusterUUID: "cid"}
-		}, true, 0},
+		}, true, 422},
 		{"add node", func(h IAppHandler) fiber.Handler { return h.AddNode }, "/cluster/:cluster_id/group/:nodegroup_id", "/cluster/cid/group/ng", `{}`, func(m *handlerMocks, e error) any {
 			m.groups.EXPECT().AddNode(gomock.Any(), "tok", "cid", "ng").Return(resource.AddNodeResponse{ClusterID: "cid", NodeGroupID: "ng", ComputeID: "server"}, e)
 			return resource.AddNodeResponse{ClusterID: "cid", NodeGroupID: "ng", ComputeID: "server"}
 		}, true, 422},
-		{"nodes", func(h IAppHandler) fiber.Handler { return h.GetNodes }, "/group/:nodegroup_id", "/group/ng", `{}`, func(m *handlerMocks, e error) any {
-			m.compute.EXPECT().GetInstances(gomock.Any(), "tok", "ng").Return([]resource.Servers{{Id: "openstack:///server"}}, e)
+		{"nodes", func(h IAppHandler) fiber.Handler { return h.GetNodes }, "/cluster/:cluster_id/group/:nodegroup_id", "/cluster/cid/group/ng", `{}`, func(m *handlerMocks, e error) any {
+			m.groups.EXPECT().GetNodes(gomock.Any(), "tok", "cid", "ng").Return([]resource.Servers{{Id: "openstack:///server"}}, e)
 			return []resource.Servers{{Id: "openstack:///server"}}
 		}, false, 422},
 		{"node groups", func(h IAppHandler) fiber.Handler { return h.GetNodeGroups }, "/cluster/:cluster_id/group/:nodegroup_id", "/cluster/cid/group/ng", `{}`, func(m *handlerMocks, e error) any {
@@ -137,15 +136,15 @@ func TestHandlerRequests(t *testing.T) {
 			min := uint32(2)
 			m.groups.EXPECT().UpdateNodeGroups(gomock.Any(), "tok", "cid", "ng", request.UpdateNodeGroupRequest{MinNodes: &min}).Return(resource.UpdateNodeGroupResponse{NodeGroupID: "ng", MinSize: 2}, e)
 			return resource.UpdateNodeGroupResponse{NodeGroupID: "ng", MinSize: 2}
-		}, false, 0},
+		}, false, 422},
 		{"delete node", func(h IAppHandler) fiber.Handler { return h.DeleteNode }, "/cluster/:cluster_id/group/:nodegroup_id/node/:id", "/cluster/cid/group/ng/node/server", `{}`, func(m *handlerMocks, e error) any {
 			m.groups.EXPECT().DeleteNode(gomock.Any(), "tok", "cid", "ng", "server").Return(resource.DeleteNodeResponse{ClusterID: "cid", NodeGroupID: "ng"}, e)
 			return resource.DeleteNodeResponse{ClusterID: "cid", NodeGroupID: "ng"}
-		}, false, 0},
+		}, false, 422},
 		{"create node group", func(h IAppHandler) fiber.Handler { return h.CreateNodeGroup }, "/cluster/:cluster_id/group", "/cluster/cid/group", `{"nodeGroupName":"workers","nodeGroupMinSize":2}`, func(m *handlerMocks, e error) any {
 			m.groups.EXPECT().CreateNodeGroup(gomock.Any(), "tok", "cid", request.CreateNodeGroupRequest{NodeGroupName: "workers", NodeGroupMinSize: 2}).Return(resource.CreateNodeGroupResponse{ClusterID: "cid", NodeGroupID: "ng"}, e)
 			return resource.CreateNodeGroupResponse{ClusterID: "cid", NodeGroupID: "ng"}
-		}, false, 0},
+		}, false, 422},
 		{"delete node group", func(h IAppHandler) fiber.Handler { return h.DeleteNodeGroup }, "/cluster/:cluster_id/group/:nodegroup_id", "/cluster/cid/group/ng", `{}`, func(m *handlerMocks, e error) any {
 			m.groups.EXPECT().DeleteNodeGroup(gomock.Any(), "tok", "cid", "ng").Return(e)
 			return nil
@@ -157,7 +156,7 @@ func TestHandlerRequests(t *testing.T) {
 		{"cluster errors", func(h IAppHandler) fiber.Handler { return h.GetClusterErrors }, "/cluster/:cluster_id", "/cluster/cid", `{}`, func(m *handlerMocks, e error) any {
 			m.cluster.EXPECT().GetClusterErrors(gomock.Any(), "tok", "cid").Return([]resource.GetClusterErrorsResponse{{ClusterUUID: "cid", ErrorMessage: "failed"}}, e)
 			return []resource.GetClusterErrorsResponse{{ClusterUUID: "cid", ErrorMessage: "failed"}}
-		}, true, 0},
+		}, true, 422},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -178,16 +177,14 @@ func TestHandlerRequests(t *testing.T) {
 				resp, body := handlerRequest(t, tc.handler(h), tc.path, tc.url, tc.body, "")
 				assert.Equal(t, 401, resp.StatusCode, string(body))
 			})
-			if tc.errorStatus != 0 {
-				t.Run("service error", func(t *testing.T) {
-					h, m := newHandlerMocks(t)
-					tc.setup(m, errors.New("private backend failure"))
-					resp, body := handlerRequest(t, tc.handler(h), tc.path, tc.url, tc.body, "tok")
-					assert.Equal(t, tc.errorStatus, resp.StatusCode, string(body))
-					assert.NotContains(t, string(body), "private backend failure")
-					assert.Contains(t, string(body), `"error"`)
-				})
-			}
+			t.Run("service error", func(t *testing.T) {
+				h, m := newHandlerMocks(t)
+				tc.setup(m, errors.New("private backend failure"))
+				resp, body := handlerRequest(t, tc.handler(h), tc.path, tc.url, tc.body, "tok")
+				assert.Equal(t, tc.errorStatus, resp.StatusCode, string(body))
+				assert.NotContains(t, string(body), "private backend failure")
+				assert.Contains(t, string(body), `"error"`)
+			})
 		})
 	}
 }
@@ -230,20 +227,13 @@ func TestGetKubeConfig_Download(t *testing.T) {
 }
 
 func TestPublicAndHealthHandlers(t *testing.T) {
-	testutil.SetConfig(t, map[string]any{"APP_NAME": "vke-test", "ENV": "test", "VERSION": "test-version"})
 	h, _ := newHandlerMocks(t)
 	resp, body := handlerRequest(t, h.App, "/", "/", "", "")
-	assert.Equal(t, 200, resp.StatusCode)
-	var app struct {
-		Data resource.AppResource `json:"data"`
-	}
-	require.NoError(t, json.Unmarshal(body, &app))
-	assert.Equal(t, "vke-test", app.Data.App)
-	assert.Equal(t, "test", app.Data.Env)
-	assert.Equal(t, "test-version", app.Data.Version)
-	assert.False(t, app.Data.Time.IsZero())
-	_, body = handlerRequest(t, h.ClusterInfo, "/", "/", "", "")
-	assert.JSONEq(t, `{"data":{"cluster_name":"vke-test-cluster","cluster_id":"vke-test-cluster"}}`, string(body))
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, "vke", string(body))
+	resp, body = handlerRequest(t, h.ClusterInfo, "/", "/", "", "")
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, "vke", string(body))
 	healthcheck.InitHealthCheck(nil)
 	t.Cleanup(func() { healthcheck.InitHealthCheck(nil) })
 	health := NewHealthCheckHandler()
@@ -269,7 +259,8 @@ func TestCreateCluster_InitializationErrors(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, m := newHandlerMocks(t)
-			m.jobs.EXPECT().GetJobByIdempotencyKey(gomock.Any(), gomock.Any()).Return(nil, errors.New("not found"))
+			authorized := m.cluster.EXPECT().AuthorizeProject(gomock.Any(), "tok", "project").Return(nil)
+			m.jobs.EXPECT().GetJobByIdempotencyKey(gomock.Any(), gomock.Any()).After(authorized).Return(nil, errors.New("not found"))
 			m.cluster.EXPECT().InitCreateCluster(gomock.Any(), "tok", gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, _ string, r *request.CreateClusterRequest, id string) error {
 				assert.Equal(t, "demo", r.ClusterName)
 				assert.NotEmpty(t, id)
@@ -284,57 +275,49 @@ func TestCreateCluster_InitializationErrors(t *testing.T) {
 	assert.Equal(t, 401, resp.StatusCode)
 }
 
-func TestDestroyCluster_EncryptedJobAndQueueFailure(t *testing.T) {
+func TestDestroyCluster_JobAndQueueFailures(t *testing.T) {
 	for _, tc := range []struct {
-		name, url, key        string
+		name, url             string
 		duplicate, lookupFail bool
 		status                int
 	}{
-		{"missing encryption", "", "", false, false, 500},
-		{"queue unconfigured", "", "key", false, false, 503},
-		{"queue connection rejected", "://invalid", "key", false, false, 503},
-		{"duplicate delete", "", "key", true, false, 503},
-		{"persistence failed", "", "key", true, true, 422},
+		{"queue unconfigured", "", false, false, 503},
+		{"queue connection rejected", "://invalid", false, false, 503},
+		{"duplicate delete", "", true, false, 503},
+		{"persistence failed", "", true, true, 422},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			testutil.SetConfig(t, map[string]any{"VKE_ENCRYPTION_KEY": tc.key, "RABBITMQ_URL": tc.url, "RABBITMQ_QUEUE": "jobs"})
+			testutil.SetConfig(t, map[string]any{"RABBITMQ_URL": tc.url, "RABBITMQ_QUEUE": "jobs"})
 			h, m := newHandlerMocks(t)
 			authorized := m.cluster.EXPECT().GetCluster(gomock.Any(), "tok", "cid").Return(resource.GetClusterResponse{ClusterID: "cid", ProjectID: "project"}, nil)
-			if tc.key != "" {
-				var savedPayload []byte
-				m.jobs.EXPECT().CreateJob(gomock.Any(), gomock.Any()).After(authorized).DoAndReturn(func(_ context.Context, j *model.Job) error {
-					assert.Equal(t, "CLUSTER_DELETE", j.JobType)
-					assert.Equal(t, "cid", j.ClusterUUID)
-					assert.Equal(t, "project", j.ProjectUUID)
-					savedPayload = append([]byte(nil), j.Payload...)
-					assert.Equal(t, "delete_cluster:cid", j.IdempotencyKey)
-					assert.Equal(t, "QUEUED", j.Status)
-					assert.Equal(t, 10, j.MaxAttempts)
-					require.NotNil(t, j.NextRunAt)
-					var payload request.DeleteClusterJobPayload
-					require.NoError(t, json.Unmarshal(j.Payload, &payload))
-					assert.Empty(t, payload.AuthToken)
-					assert.Equal(t, "cid", payload.ClusterID)
-					plain, err := utils.DecryptAESGCM(utils.DeriveKeySHA256(tc.key), payload.AuthTokenEnc)
-					require.NoError(t, err)
-					assert.Equal(t, "tok", plain)
-					if tc.duplicate {
-						return errors.New("duplicate")
-					}
-					return nil
-				})
+			issued := m.cluster.EXPECT().IssueDeleteCredential(gomock.Any(), "tok", "cid").After(authorized).Return(nil)
+			var savedPayload []byte
+			m.jobs.EXPECT().CreateJob(gomock.Any(), gomock.Any()).After(issued).DoAndReturn(func(_ context.Context, j *model.Job) error {
+				assert.Equal(t, "CLUSTER_DELETE", j.JobType)
+				assert.Equal(t, "cid", j.ClusterUUID)
+				assert.Equal(t, "project", j.ProjectUUID)
+				savedPayload = append([]byte(nil), j.Payload...)
+				assert.Equal(t, "delete_cluster:cid", j.IdempotencyKey)
+				assert.Equal(t, "QUEUED", j.Status)
+				assert.Equal(t, 10, j.MaxAttempts)
+				require.NotNil(t, j.NextRunAt)
+				assert.JSONEq(t, `{"cluster_id":"cid"}`, string(j.Payload))
 				if tc.duplicate {
-					var err error
-					if tc.lookupFail {
-						err = errors.New("lookup failed")
-					}
-					m.jobs.EXPECT().GetJobByIdempotencyKey(gomock.Any(), "delete_cluster:cid").Return(&model.Job{JobUUID: "old-job", JobType: "CLUSTER_DELETE", ClusterUUID: "cid"}, err)
-					if !tc.lookupFail {
-						m.jobs.EXPECT().RefreshJobPayload(gomock.Any(), "old-job", gomock.Any()).DoAndReturn(func(_ context.Context, _ string, payload datatypes.JSON) error {
-							assert.Equal(t, savedPayload, []byte(payload))
-							return nil
-						})
-					}
+					return errors.New("duplicate")
+				}
+				return nil
+			})
+			if tc.duplicate {
+				var err error
+				if tc.lookupFail {
+					err = errors.New("lookup failed")
+				}
+				m.jobs.EXPECT().GetJobByIdempotencyKey(gomock.Any(), "delete_cluster:cid").Return(&model.Job{JobUUID: "old-job", JobType: "CLUSTER_DELETE", ClusterUUID: "cid"}, err)
+				if !tc.lookupFail {
+					m.jobs.EXPECT().RefreshJobPayload(gomock.Any(), "old-job", gomock.Any()).DoAndReturn(func(_ context.Context, _ string, payload datatypes.JSON) error {
+						assert.Equal(t, savedPayload, []byte(payload))
+						return nil
+					})
 				}
 			}
 			resp, body := handlerRequest(t, h.DestroyCluster, "/cluster/:cluster_id", "/cluster/cid", "", "tok")
